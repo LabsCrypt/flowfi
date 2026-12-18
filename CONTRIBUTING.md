@@ -155,7 +155,7 @@ docker compose down -v
 
 ```bash
 cd backend
-npm install
+npm ci --prefix ..
 ```
 
 2. **Set Up Database**
@@ -206,7 +206,7 @@ Backend runs on: `http://localhost:3001`
 
 ```bash
 cd frontend
-npm install
+npm ci --prefix ..
 ```
 
 2. **Start Development Server**

@@ -10,11 +10,11 @@ and mirrored below with a **Try-it-out** console.
 
 import OpenApiConsole from '@site/src/components/OpenApiConsole';
 
-<OpenApiConsole specUrl="https://api.flowfi.xyz/api-docs/swagger.json" />
+<OpenApiConsole specUrl="https://api.flowfi.xyz/api-docs.json" />
 
 ## Conventions
 
-- **Versioned base path** — everything lives under `/api/v1/`.
+- **Versioned base path** — everything lives under `/v1/`.
 - **Auth** — wallet JWTs (`Authorization: Bearer …`) for user-scoped routes;
   admin routes additionally require the admin role claim.
 - **Errors** — JSON `{ "error": { "code", "message", "requestId"? } }`
@@ -34,7 +34,7 @@ import OpenApiConsole from '@site/src/components/OpenApiConsole';
 | POST | `/api/v1/streams/:id/withdraw` | Withdraw accrued |
 | POST | `/api/v1/streams/:id/top-up` | Extend a linear stream |
 | POST | `/api/v1/streams/:id/pause` / `resume` / `cancel` | Lifecycle |
-| GET | `/api/v1/events/stream` | SSE event feed |
+| GET | `/v1/events/subscribe` | SSE event feed |
 | GET | `/api/v1/analytics/tvl` | Protocol TVL (#1480) |
 | GET | `/api/v1/analytics/historical` | Chart series (#1480) |
 | GET | `/api/v1/analytics/defillama` | DefiLlama adapter (#1480) |
