@@ -507,6 +507,39 @@ describe('SentinelService — config', () => {
     process.env = original;
   });
 
+  it('requires a dedicated proposal secret in production', () => {
+    const original = { ...process.env };
+    process.env.NODE_ENV = 'production';
+    delete process.env.SENTINEL_PROPOSAL_SECRET;
+    process.env.JWT_SECRET = 'jwt-secret-must-not-be-reused';
+
+    expect(() => getSentinelConfig()).toThrow(/SENTINEL_PROPOSAL_SECRET/);
+
+    process.env.SENTINEL_PROPOSAL_SECRET = 'dedicated-proposal-secret';
+    expect(getSentinelConfig().proposalSecret).toBe('dedicated-proposal-secret');
+    process.env = original;
+  });
+
+  it('prunes expired tracker keys and cooldowns as new events arrive', async () => {
+    const { service, set } = makeHarness({
+      velocityMinEvents: 100,
+      retentionMs: 1_000,
+      alertCooldownMs: 500,
+    });
+    await service.recordWithdrawal(withdrawal({ address: 'GOLD', now: START }));
+    const internal = service as unknown as {
+      trackedKeys: Map<string, number>;
+      cooldowns: Map<string, number>;
+    };
+    internal.cooldowns.set('expired-cooldown', START);
+
+    set(START + 1_001);
+    await service.recordWithdrawal(withdrawal({ address: 'GNEW', now: START + 1_001 }));
+
+    expect(internal.trackedKeys.has('wallet_withdrawal_rate:GOLD')).toBe(false);
+    expect(internal.cooldowns.has('expired-cooldown')).toBe(false);
+  });
+
   it('is a no-op when disabled', async () => {
     const { service } = makeHarness({ enabled: false, velocityMinEvents: 1 });
     const incidents = await service.recordWithdrawal(
