@@ -813,11 +813,24 @@ impl StreamContract {
         save_stream(&env, stream_id, &stream);
 
         if settled_amount > 0 {
-            token::Client::new(&env, &stream.token_address).transfer(
-                &env.current_contract_address(),
-                &current_recipient,
-                &settled_amount,
-            );
+            // An allowance stream escrows nothing: the settled amount is pulled
+            // from the sender through the approval, never from the contract's
+            // pooled escrow (#1967).
+            let token_client = token::Client::new(&env, &stream.token_address);
+            if stream.is_allowance_based {
+                token_client.transfer_from(
+                    &env.current_contract_address(),
+                    &stream.sender,
+                    &current_recipient,
+                    &settled_amount,
+                );
+            } else {
+                token_client.transfer(
+                    &env.current_contract_address(),
+                    &current_recipient,
+                    &settled_amount,
+                );
+            }
         }
 
         env.events().publish(
@@ -2303,9 +2316,23 @@ impl StreamContract {
         // pooled escrow.
         Self::record_withdrawal(&env, &mut stream, stream_id, claimable, now)?;
 
+        let token_client = token::Client::new(&env, &principal_token);
+
+        // An allowance stream escrows nothing, so the router's input must come
+        // from the sender's approval, not from other streams' pooled escrow
+        // (#1968). Pull exactly `claimable` into the contract first; the router
+        // then consumes it, leaving the contract's balance unchanged.
+        if stream.is_allowance_based {
+            token_client.transfer_from(
+                &env.current_contract_address(),
+                &stream.sender,
+                &env.current_contract_address(),
+                &claimable,
+            );
+        }
+
         // Grant the router a one-shot allowance for exactly this stream's
         // claimable amount, then revoke it once the swap has settled.
-        let token_client = token::Client::new(&env, &principal_token);
         let allowance_expiry = env.ledger().sequence() + SWAP_ALLOWANCE_LEDGERS;
         token_client.approve(
             &env.current_contract_address(),
@@ -2346,6 +2373,27 @@ impl StreamContract {
             &0,
             &allowance_expiry,
         );
+
+        emit_tokens_withdrawn(
+            &env,
+            TokensWithdrawnEvent {
+                stream_id,
+                recipient: recipient.clone(),
+                amount: claimable,
+                timestamp: stream.last_update_time,
+            },
+        );
+
+        if stream.is_completed() {
+            emit_stream_completed(
+                &env,
+                StreamCompletedEvent {
+                    stream_id,
+                    recipient: recipient.clone(),
+                    total_withdrawn: stream.withdrawn_amount,
+                },
+            );
+        }
 
         // Emit cross-asset withdrawal event
         emit_cross_asset_withdrawal_executed(
@@ -3041,6 +3089,8 @@ impl StreamContract {
     /// - `InvalidDuration`     — `duration` is 0.
     /// - `InvalidTokenAddress` — `token_address` is not a token contract.
     /// - `AllowanceLocked`     — insufficient allowance on the token.
+    /// - `InvalidRate`         — the allowance is smaller than `duration`, so
+    ///   the per-second rate would round down to zero and never accrue.
     pub fn create_allowance_stream(
         env: Env,
         sender: Address,
@@ -3074,6 +3124,9 @@ impl StreamContract {
         // stream could never pay out, and the `duration` it validated was
         // never used.
         let rate_per_second = allowance / (duration as i128);
+        if rate_per_second == 0 {
+            return Err(StreamError::InvalidRate);
+        }
 
         save_stream(
             &env,
@@ -3231,12 +3284,26 @@ impl StreamContract {
             let token_client = token::Client::new(&env, &stream.token_address);
             let contract_address = env.current_contract_address();
 
-            if accrued_amount > 0 {
-                token_client.transfer(&contract_address, &recipient, &accrued_amount);
-            }
+            if stream.is_allowance_based {
+                // Nothing was escrowed (#1966): pay what has vested through the
+                // sender's approval and refund nothing — the remainder never
+                // left the sender's balance.
+                if accrued_amount > 0 {
+                    token_client.transfer_from(
+                        &contract_address,
+                        &sender,
+                        &recipient,
+                        &accrued_amount,
+                    );
+                }
+            } else {
+                if accrued_amount > 0 {
+                    token_client.transfer(&contract_address, &recipient, &accrued_amount);
+                }
 
-            if refunded_amount > 0 {
-                token_client.transfer(&contract_address, &sender, &refunded_amount);
+                if refunded_amount > 0 {
+                    token_client.transfer(&contract_address, &sender, &refunded_amount);
+                }
             }
 
             env.events().publish(

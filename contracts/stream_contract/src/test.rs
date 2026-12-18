@@ -8402,3 +8402,174 @@ fn test_coverage_set_stream_arbiter_is_locked_once_a_dispute_is_open() {
         Err(Ok(StreamError::ArbiterLocked))
     );
 }
+
+// ─── Allowance streams never touch pooled escrow (#1966–#1969) ─────────────
+
+/// Sets up an escrowed stream alongside an allowance stream on the same token,
+/// so tests can assert the pooled escrow is left untouched.
+fn allowance_stream_beside_escrow(
+    env: &Env,
+) -> (
+    Address,
+    StreamContractClient<'_>,
+    Address,
+    Address,
+    u64,
+    u64,
+) {
+    let (token, _) = create_token(env);
+    let client = create_contract(env);
+    let sender = Address::generate(env);
+    let recipient = Address::generate(env);
+    let other_sender = Address::generate(env);
+    let other_recipient = Address::generate(env);
+
+    mint(env, &token, &other_sender, 1_000);
+    let escrowed = client.create_stream(&other_sender, &other_recipient, &token, &1_000, &100);
+
+    mint(env, &token, &sender, 1_000);
+    token::Client::new(env, &token).approve(
+        &sender,
+        &client.address,
+        &1_000,
+        &(env.ledger().sequence() + 10_000),
+    );
+    // 1_000 approved over 100s → 10 tokens per second.
+    let allowance = client.create_allowance_stream(&sender, &recipient, &token, &100);
+
+    (token, client, sender, recipient, allowance, escrowed)
+}
+
+#[test]
+fn test_resolve_dispute_on_allowance_stream_pulls_from_sender_not_escrow() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token, client, sender, recipient, id, escrowed) = allowance_stream_beside_escrow(&env);
+    let token_client = token::Client::new(&env, &token);
+    let arbiter = Address::generate(&env);
+
+    client.set_stream_arbiter(&sender, &id, &Some(arbiter.clone()));
+    advance(&env, 10);
+    client.request_dispute(&sender, &id);
+    client.resolve_dispute(&arbiter, &id, &true);
+
+    // The vested 100 came out of the sender's balance via the approval.
+    assert_eq!(token_client.balance(&recipient), 100);
+    assert_eq!(token_client.balance(&sender), 900);
+    assert_eq!(token_client.allowance(&sender, &client.address), 900);
+
+    // No refund was paid out of the pooled escrow.
+    assert_eq!(token_client.balance(&client.address), 1_000);
+    assert_eq!(client.get_claimable_amount(&escrowed), Some(100));
+    assert_eq!(
+        client.get_stream(&id).unwrap().status,
+        StreamStatus::Cancelled
+    );
+}
+
+#[test]
+fn test_transfer_recipient_on_allowance_stream_settles_from_sender() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token, client, sender, recipient, id, _) = allowance_stream_beside_escrow(&env);
+    let token_client = token::Client::new(&env, &token);
+    let new_recipient = Address::generate(&env);
+
+    advance(&env, 10);
+    client.transfer_recipient(&recipient, &id, &new_recipient);
+
+    assert_eq!(token_client.balance(&recipient), 100);
+    assert_eq!(token_client.balance(&sender), 900);
+    assert_eq!(token_client.balance(&client.address), 1_000);
+    assert_eq!(client.get_stream(&id).unwrap().recipient, new_recipient);
+}
+
+#[test]
+fn test_withdraw_and_swap_on_allowance_stream_pulls_from_sender_and_emits_events() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token, client, sender, recipient, id, escrowed) = allowance_stream_beside_escrow(&env);
+    let token_client = token::Client::new(&env, &token);
+    let (target, _) = create_token(&env);
+    let router = register_swap_router(&env);
+    mint(&env, &target, &router, 10_000);
+    TestDexRouterClient::new(&env, &router).set_rate(&client.address, &2, &1);
+
+    // Drain the whole allowance stream so it completes.
+    advance(&env, 100);
+    let deadline = env.ledger().timestamp() + 1_000;
+    let output = client.withdraw_and_swap(&recipient, &id, &target, &1_500, &router, &deadline);
+    let events = env.events().all();
+
+    assert_eq!(output, 2_000);
+    assert_eq!(token::Client::new(&env, &target).balance(&recipient), 2_000);
+    // Principal came from the sender; the pooled escrow is intact.
+    assert_eq!(token_client.balance(&sender), 0);
+    assert_eq!(token_client.balance(&client.address), 1_000);
+    assert_eq!(client.get_claimable_amount(&escrowed), Some(1_000));
+    assert!(client.is_stream_completed(&id));
+
+    let has_topic = |name: &str| {
+        events.iter().any(|e| {
+            Symbol::try_from_val(&env, &e.1.get(0).unwrap())
+                .map(|s| s == Symbol::new(&env, name))
+                .unwrap_or(false)
+        })
+    };
+    assert!(has_topic("tokens_withdrawn"));
+    assert!(has_topic("stream_completed"));
+}
+
+#[test]
+fn test_withdraw_and_swap_emits_withdrawn_but_not_completed_on_partial_claim() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token, _) = create_token(&env);
+    let (target, _) = create_token(&env);
+    let client = create_contract(&env);
+    let router = register_swap_router(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    mint(&env, &token, &sender, 1_000);
+
+    let id = client.create_stream(&sender, &recipient, &token, &1_000, &100);
+    advance(&env, 50);
+    mint(&env, &target, &router, 10_000);
+    TestDexRouterClient::new(&env, &router).set_rate(&client.address, &1, &1);
+
+    let deadline = env.ledger().timestamp() + 1_000;
+    client.withdraw_and_swap(&recipient, &id, &target, &1, &router, &deadline);
+    let events = env.events().all();
+
+    let has_topic = |name: &str| {
+        events.iter().any(|e| {
+            Symbol::try_from_val(&env, &e.1.get(0).unwrap())
+                .map(|s| s == Symbol::new(&env, name))
+                .unwrap_or(false)
+        })
+    };
+    assert!(has_topic("tokens_withdrawn"));
+    assert!(!has_topic("stream_completed"));
+}
+
+#[test]
+fn test_create_allowance_stream_rejects_zero_rate() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token, _) = create_token(&env);
+    let client = create_contract(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+
+    token::Client::new(&env, &token).approve(
+        &sender,
+        &client.address,
+        &99,
+        &(env.ledger().sequence() + 1_000),
+    );
+    // 99 over 100s rounds the rate down to zero.
+    assert_stream_error!(
+        client.try_create_allowance_stream(&sender, &recipient, &token, &100),
+        StreamError::InvalidRate
+    );
+}
