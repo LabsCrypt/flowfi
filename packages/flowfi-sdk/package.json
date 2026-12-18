@@ -22,7 +22,7 @@
     "codegen": "../../scripts/generate-sdk.sh"
   },
   "dependencies": {
-    "@stellar/stellar-sdk": "^17.0.1"
+    "@stellar/stellar-sdk": "^17.5.0"
   },
   "peerDependencies": {
     "@stellar/freighter-api": "^6.0.1"
