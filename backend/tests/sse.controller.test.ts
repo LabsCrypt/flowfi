@@ -9,6 +9,7 @@ vi.mock('../src/services/sse.service.js', () => ({
     isShuttingDown: vi.fn(),
     checkCapacity: vi.fn(),
     addClient: vi.fn(),
+    closeClient: vi.fn(),
   },
 }));
 
@@ -26,6 +27,8 @@ describe('SSE Controller', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    (sseService.addClient as any).mockReset();
+    (sseService.closeClient as any).mockReset();
     req = {
       headers: {},
       query: {},
@@ -73,6 +76,48 @@ describe('SSE Controller', () => {
 
     expect(res.writeHead).toHaveBeenCalledWith(200, expect.any(Object));
     expect(sseService.addClient).toHaveBeenCalled();
+  });
+
+  it('rejects without SSE headers when capacity fills between the check and registration (#2000)', async () => {
+    (sseService.isShuttingDown as any).mockReturnValue(false);
+    (sseService.checkCapacity as any).mockReturnValue({ allowed: true });
+    (sseService.addClient as any).mockReturnValue({
+      allowed: false,
+      status: 429,
+      retryAfterSeconds: 60,
+      message: 'Too many SSE connections from this IP. Max 5.',
+    });
+    (req as any).user = { publicKey: 'GUSER1' };
+    (prisma.stream.findMany as any).mockResolvedValue([]);
+
+    await subscribe(req as Request, res as Response);
+
+    expect(res.setHeader).toHaveBeenCalledWith('Retry-After', '60');
+    expect(res.status).toHaveBeenCalledWith(429);
+    expect(res.json).toHaveBeenCalledWith(
+      expect.objectContaining({
+        error: expect.objectContaining({ code: 'SSE_CONNECTION_REJECTED' }),
+      }),
+    );
+    expect(res.writeHead).not.toHaveBeenCalled();
+    expect(res.write).not.toHaveBeenCalled();
+  });
+
+  it('cleans up the registration when writing SSE headers fails (#2000)', async () => {
+    (sseService.isShuttingDown as any).mockReturnValue(false);
+    (sseService.checkCapacity as any).mockReturnValue({ allowed: true });
+    (sseService.addClient as any).mockReturnValue({ allowed: true, clientId: 'c1' });
+    (sseService.closeClient as any).mockImplementation(() => undefined);
+    (req as any).user = { publicKey: 'GUSER1' };
+    (prisma.stream.findMany as any).mockResolvedValue([]);
+    (res.writeHead as any).mockImplementation(() => {
+      throw new Error('socket gone');
+    });
+
+    await subscribe(req as Request, res as Response);
+
+    expect(sseService.closeClient).toHaveBeenCalledWith('c1', 'head-write-failure');
+    expect(res.status).toHaveBeenCalledWith(500);
   });
 
   it('generates clientId with a CSPRNG instead of Math.random (#1534)', async () => {
