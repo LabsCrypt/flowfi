@@ -51,6 +51,27 @@ const checks = [
     fix: 'Create .github/workflows/security.yml for automated security checks'
   },
   {
+    name: 'Gitleaks configuration is present and extends the default rules',
+    check: () => {
+      const path = join(rootDir, '.gitleaks.toml');
+      if (!existsSync(path)) return false;
+      const config = readFileSync(path, 'utf8');
+      return /\[extend\]/.test(config) && /useDefault\s*=\s*true/.test(config) && /\[\[allowlists\]\]/.test(config);
+    },
+    fix: 'Add .gitleaks.toml with the default ruleset and reviewed allowlists'
+  },
+  {
+    name: 'Security workflow contains required scanning jobs',
+    check: () => {
+      const path = join(rootDir, '.github/workflows/security.yml');
+      if (!existsSync(path)) return false;
+      const workflow = readFileSync(path, 'utf8');
+      return ['dependency-check:', 'cargo-audit:', 'secret-scanning:', 'semgrep-sast:', 'codeql-analysis:']
+        .every(job => workflow.includes(job));
+    },
+    fix: 'Keep dependency, secret, SAST, CodeQL, and Cargo audit jobs in security.yml'
+  },
+  {
     name: 'SECURITY.md contains required sections',
     check: () => {
       if (!existsSync(join(rootDir, 'SECURITY.md'))) return false;
