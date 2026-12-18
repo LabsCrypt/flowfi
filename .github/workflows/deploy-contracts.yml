@@ -93,7 +93,7 @@ jobs:
             echo "ERROR: optimized WASM exceeds 64KB budget ($SIZE bytes)"
             exit 1
           fi
-          echo "WASM_WASM_PATH=$WASM" >> $GITHUB_ENV
+          echo "WASM_PATH=$WASM" >> "$GITHUB_ENV"
 
       - name: Deploy & Initialize Contract
         run: ./scripts/deploy.sh --network "$NETWORK"
@@ -103,14 +103,14 @@ jobs:
         run: |
           set -euo pipefail
           CONTRACT_ID=$(jq -r --arg net "$NETWORK" '.[$net].contractId' deployment-info.json)
-          echo "contract_id=$CONTRACT_ID" >> $GITHUB_OUTPUT
-          echo "deployment-json=$(jq -c . deployment-info.json)" >> $GITHUB_OUTPUT
+          echo "contract_id=$CONTRACT_ID" >> "$GITHUB_OUTPUT"
+          echo "deployment-json=$(jq -c . deployment-info.json)" >> "$GITHUB_OUTPUT"
 
       - name: Emit Deployment Summary
         if: always()
         env:
           CONTRACT_ID: ${{ steps.contract.outputs.contract_id }}
-          WASM_PATH: ${{ env.WASM_WASM_PATH }}
+          WASM_PATH: ${{ env.WASM_PATH }}
           DEPLOYMENT_JSON: ${{ steps.contract.outputs.deployment-json }}
         run: |
           {
