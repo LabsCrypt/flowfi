@@ -6,6 +6,7 @@ import { useStreamEvents } from "@/hooks/useStreamEvents";
 import { formatAmount, getDefaultTokenDecimals } from "@/utils/amount";
 import { logger } from "@/lib/logger";
 import { Button } from "./ui/Button";
+import { formatDateTime } from "@/utils/format";
 
 /**
  * Parse an SSE payload amount into a display value without throwing.
@@ -276,7 +277,7 @@ export const NotificationDropdown: React.FC<NotificationDropdownProps> = ({ publ
                                     >
                                         <p className="text-sm text-white font-medium">{notification.message}</p>
                                         <p className="text-xs text-slate-400 mt-1">
-                                            {new Date(notification.timestamp).toLocaleString()}
+                                            {formatDateTime(notification.timestamp)}
                                         </p>
                                     </div>
                                 ))}
