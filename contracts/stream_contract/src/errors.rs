@@ -294,7 +294,8 @@ pub enum StreamError {
     PositionNotFound = 49,
     /// The arbiter cannot be changed while a dispute is open. A sender who could
     /// swap the arbiter mid-dispute could replace the decider with someone who
-    /// rules in their favour.
+    /// rules in their favour. Also returned by `cancel_stream` on a stream with
+    /// an arbiter: only the arbiter can end it, through `resolve_dispute`.
     ArbiterLocked = 50,
 }
 

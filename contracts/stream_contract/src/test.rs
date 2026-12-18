@@ -7668,6 +7668,43 @@ fn test_all_read_only_position_queries_extend_ttl() {
     assert!(ttl_after_completed >= storage::PERSISTENT_BUMP_AMOUNT - 10);
 }
 
+/// `extend_stream_ttl` is only a `load_stream`; it renews the record because
+/// `try_load_stream` bumps on read, as storage.rs documents (#1975).
+#[test]
+fn test_extend_stream_ttl_renews_record_via_read_path() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token, _) = create_token(&env);
+    let client = create_contract(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    mint(&env, &token, &sender, 1_000);
+
+    let id = client.create_stream(&sender, &recipient, &token, &1_000, &1_000);
+    let contract = client.address.clone();
+    let key = DataKey::Stream(id);
+
+    env.ledger().with_mut(|l| l.sequence_number += 400_000);
+    env.as_contract(&contract, || {
+        env.storage().instance().extend_ttl(
+            storage::INSTANCE_LIFETIME_THRESHOLD,
+            storage::INSTANCE_BUMP_AMOUNT,
+        );
+    });
+    let before = env.as_contract(&contract, || env.storage().persistent().get_ttl(&key));
+    assert!(before < storage::PERSISTENT_LIFETIME_THRESHOLD);
+
+    client.extend_stream_ttl(&id);
+
+    let after = env.as_contract(&contract, || env.storage().persistent().get_ttl(&key));
+    assert!(after >= storage::PERSISTENT_BUMP_AMOUNT - 10);
+
+    assert_eq!(
+        client.try_extend_stream_ttl(&999),
+        Err(Ok(StreamError::StreamNotFound))
+    );
+}
+
 #[test]
 fn test_bump_position_ttl_helper_directly() {
     let env = Env::default();
@@ -8401,6 +8438,92 @@ fn test_coverage_set_stream_arbiter_is_locked_once_a_dispute_is_open() {
         client.try_set_stream_arbiter(&sender, &id, &Some(Address::generate(&env))),
         Err(Ok(StreamError::ArbiterLocked))
     );
+}
+
+// ─── cancel_stream respects the arbiter (#1974) ────────────────────────────
+
+#[test]
+fn test_cancel_stream_rejects_arbitrated_stream() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token, _) = create_token(&env);
+    let client = create_contract(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    mint(&env, &token, &sender, 1_000);
+
+    let id = client.create_stream(&sender, &recipient, &token, &1_000, &1_000);
+    client.set_stream_arbiter(&sender, &id, &Some(Address::generate(&env)));
+    advance(&env, 100);
+
+    assert_eq!(
+        client.try_cancel_stream(&sender, &id),
+        Err(Ok(StreamError::ArbiterLocked))
+    );
+    let stream = client.get_stream(&id).unwrap();
+    assert!(stream.is_active);
+    assert_eq!(stream.status, StreamStatus::Active);
+    assert_eq!(
+        token::Client::new(&env, &token).balance(&client.address),
+        1_000
+    );
+}
+
+#[test]
+fn test_cancel_stream_rejected_during_open_dispute_then_arbiter_cancels() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token, _) = create_token(&env);
+    let client = create_contract(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let arbiter = Address::generate(&env);
+    mint(&env, &token, &sender, 1_000);
+
+    let id = client.create_stream(&sender, &recipient, &token, &1_000, &1_000);
+    client.set_stream_arbiter(&sender, &id, &Some(arbiter.clone()));
+    advance(&env, 400);
+    client.request_dispute(&sender, &id);
+
+    // The sender cannot pre-empt the arbiter's ruling.
+    assert_eq!(
+        client.try_cancel_stream(&sender, &id),
+        Err(Ok(StreamError::ArbiterLocked))
+    );
+
+    // The only way out is the arbiter approving the cancellation.
+    client.resolve_dispute(&arbiter, &id, &true);
+    let balances = token::Client::new(&env, &token);
+    assert_eq!(balances.balance(&recipient), 400);
+    assert_eq!(balances.balance(&sender), 600);
+    assert_eq!(
+        client.get_stream(&id).unwrap().status,
+        StreamStatus::Cancelled
+    );
+}
+
+#[test]
+fn test_cancel_stream_rejected_after_arbiter_rejects_dispute() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token, _) = create_token(&env);
+    let client = create_contract(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let arbiter = Address::generate(&env);
+    mint(&env, &token, &sender, 1_000);
+
+    let id = client.create_stream(&sender, &recipient, &token, &1_000, &1_000);
+    client.set_stream_arbiter(&sender, &id, &Some(arbiter.clone()));
+    client.request_dispute(&sender, &id);
+    client.resolve_dispute(&arbiter, &id, &false);
+
+    // A rejected dispute does not unlock unilateral cancellation.
+    assert_eq!(
+        client.try_cancel_stream(&sender, &id),
+        Err(Ok(StreamError::ArbiterLocked))
+    );
+    assert!(client.get_stream(&id).unwrap().is_active);
 }
 
 // ─── Allowance streams never touch pooled escrow (#1966–#1969) ─────────────

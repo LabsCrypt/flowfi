@@ -864,7 +864,8 @@ impl StreamContract {
     /// Permissionless on purpose: anyone may pay to keep a stream's record alive,
     /// so a long-running stream cannot be archived out from under the people
     /// relying on it. Reading the record is the whole operation, because
-    /// `load_stream` renews the TTL of the entry it reads.
+    /// `load_stream` renews the TTL of the entry it reads (see the "Which
+    /// operations bump" section of `storage.rs`).
     ///
     /// # Errors
     /// - `StreamNotFound` — no stream exists with `stream_id`.
@@ -2209,6 +2210,9 @@ impl StreamContract {
     /// - `StreamNotFound`  — no stream exists with `stream_id`.
     /// - `Unauthorized`    — caller is not the stream's sender.
     /// - `StreamInactive`  — stream is already inactive.
+    /// - `ArbiterLocked`   — the stream has an arbiter. An arbitrated stream
+    ///   cannot be cancelled unilaterally: the sender must `request_dispute`
+    ///   and the arbiter ends it through `resolve_dispute(.., true)` (#1974).
     pub fn cancel_stream(env: Env, sender: Address, stream_id: u64) -> Result<(), StreamError> {
         sender.require_auth();
 
@@ -2217,6 +2221,12 @@ impl StreamContract {
         // Validate ownership and active status
         Self::validate_stream_ownership(&stream, &sender)?;
         Self::validate_stream_active(&stream)?;
+
+        // An arbiter (and so any open dispute) means only the arbiter may end
+        // the stream; a unilateral cancel would bypass the dispute flow.
+        if stream.arbiter.is_some() {
+            return Err(StreamError::ArbiterLocked);
+        }
 
         let now = env.ledger().timestamp();
         let accrued_amount = Self::calculate_claimable(&stream, now);
