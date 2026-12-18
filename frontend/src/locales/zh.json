@@ -36,5 +36,20 @@
   "offline.lastSynced": "离线（上次同步：{time}）",
   "offline.justNow": "刚刚",
   "offline.minutesAgo": "{count} 分钟前",
-  "offline.never": "从未"
+  "offline.never": "从未",
+  "activity.title": "支付流活动",
+  "activity.subtitle": "追踪您的所有收付款流事件。",
+  "activity.exportCsv": "导出 CSV",
+  "activity.tabsLabel": "按事件类型筛选支付流活动",
+  "activity.tab.all": "全部",
+  "activity.tab.created": "已创建",
+  "activity.tab.withdrawals": "提现",
+  "activity.tab.topUps": "充值",
+  "activity.tab.cancellations": "取消",
+  "activity.tab.pausedResumed": "暂停/恢复",
+  "activity.loadMore": "加载更多活动",
+  "activity.retry": "重试",
+  "activity.accessDenied": "访问被拒绝",
+  "activity.connectWallet": "请连接钱包以查看您的支付流历史。",
+  "activity.error": "获取活动失败，请重试。"
 }

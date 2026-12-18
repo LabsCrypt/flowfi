@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, fireEvent, act } from "@testing-library/react";
 import React from "react";
 
 // ─── Mocks ──────────────────────────────────────────────────────────────────
@@ -40,6 +40,11 @@ vi.mock("@/lib/api/_shared", () => ({
 
 vi.mock("@/lib/logger", () => ({
   logger: { warn: vi.fn(), error: vi.fn(), info: vi.fn() },
+}));
+
+const downloadCSVMock = vi.hoisted(() => vi.fn());
+vi.mock("@/utils/csvExport", () => ({
+  downloadCSV: downloadCSVMock,
 }));
 
 // Every icon used by the rendered tree (ActivityHistory, TransactionTracker and
@@ -371,6 +376,135 @@ describe("ActivityContent API failure states", () => {
 
     const pleaseConnect = screen.getByText(/Please connect your wallet/);
     expect(pleaseConnect).toBeInTheDocument();
+
+    unmount();
+  });
+});
+
+describe("ActivityContent tab semantics", () => {
+  const stubConnected = () => {
+    vi.stubGlobal("localStorage", {
+      getItem: vi.fn(() => "connected-token"),
+      setItem: vi.fn(),
+      clear: vi.fn(),
+      removeItem: vi.fn(),
+      key: vi.fn(() => null),
+      length: 0,
+    });
+  };
+
+  const stubFetch = (json: () => Promise<unknown>) => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() =>
+        Promise.resolve({
+          ok: true,
+          status: 200,
+          json,
+        } as unknown as Response),
+      ),
+    );
+  };
+
+  beforeEach(() => {
+    downloadCSVMock.mockClear();
+  });
+
+  it("exposes the filter bar as an accessible tablist with tab semantics", async () => {
+    stubConnected();
+    stubFetch(async () => ({ events: [], hasMore: false }));
+
+    const { unmount } = render(<ActivityContent />);
+
+    await waitFor(() =>
+      expect(
+        screen.getByText(/No activity found for this filter/i),
+      ).toBeInTheDocument(),
+    );
+
+    const tablist = screen.getByRole("tablist");
+    expect(tablist).toBeInTheDocument();
+
+    const tabs = screen.getAllByRole("tab");
+    expect(tabs).toHaveLength(6);
+
+    const selectedTab = screen.getByRole("tab", { selected: true });
+    expect(selectedTab).toHaveTextContent("All");
+    expect(selectedTab).toHaveAttribute("type", "button");
+
+    expect(screen.getByRole("tab", { name: "Withdrawals" })).toHaveAttribute(
+      "aria-selected",
+      "false",
+    );
+
+    unmount();
+  });
+
+  it("keeps the loading state when the in-flight request is aborted", async () => {
+    stubConnected();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() =>
+        Promise.reject(new DOMException("The operation was aborted.", "AbortError")),
+      ),
+    );
+
+    const { unmount } = render(<ActivityContent />);
+
+    const loadMore = await screen.findByRole("button", {
+      name: /Load More Activity/i,
+    });
+
+    // Let the rejected (aborted) promise settle: the finally block must not
+    // clear the loading spinner for whatever request replaced this one.
+    await act(async () => {});
+
+    expect(loadMore).toBeDisabled();
+    expect(screen.queryByText(/failed to fetch activity/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /retry/i })).not.toBeInTheDocument();
+
+    unmount();
+  });
+
+  it("exports malformed amounts as 0 instead of throwing", async () => {
+    stubConnected();
+
+    const makeEvent = (id: string, amount: string | null) => ({
+      id: `evt-${id}`,
+      streamId: 12345,
+      eventType: "TOPPED_UP",
+      amount,
+      transactionHash: "",
+      ledgerSequence: 1000,
+      timestamp: 1700000000,
+      metadata: null,
+      createdAt: "2026-01-01T00:00:00Z",
+    });
+
+    stubFetch(async () => ({
+      events: [
+        makeEvent("a", "10000000000"),
+        makeEvent("b", "12.5"),
+        makeEvent("c", "oops"),
+        makeEvent("d", null),
+      ],
+      hasMore: false,
+    }));
+
+    const { unmount } = render(<ActivityContent />);
+
+    await waitFor(() =>
+      expect(screen.getByText(/Stream Activity/i)).toBeInTheDocument(),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Export CSV/i }));
+
+    expect(downloadCSVMock).toHaveBeenCalledTimes(1);
+
+    const rows = downloadCSVMock.mock.calls[0][0] as Array<
+      Record<string, string | number>
+    >;
+    expect(rows.map((row) => row["Amount"])).toEqual(["1000", "0", "0", "0"]);
 
     unmount();
   });

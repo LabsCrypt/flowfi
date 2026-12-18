@@ -186,3 +186,62 @@ describe('NotificationDropdown unread badge', () => {
         expect(screen.getByText('New stream #7 created')).toBeInTheDocument();
     });
 });
+
+describe('NotificationDropdown malformed SSE amounts', () => {
+    const bell = () => screen.getByRole('button', { name: /^notifications/i });
+    const flush = () => act(async () => {});
+
+    const amountEvent = (amount: unknown, type = 'withdrawn') => ({
+        type,
+        data: { streamId: 5, amount, tokenSymbol: 'USDC' },
+        timestamp: 1_700_000_000_000,
+    });
+
+    beforeEach(() => {
+        vi.clearAllMocks();
+    });
+
+    it('renders a notification instead of crashing when amounts are malformed', async () => {
+        mockStream({
+            events: [amountEvent('12.5'), amountEvent('not-a-number'), amountEvent(undefined)],
+        });
+        render(<NotificationDropdown publicKey={PUBLIC_KEY} />);
+        await flush();
+
+        await openDropdown();
+
+        expect(
+            await screen.findByText('You received 0 USDC from stream #5'),
+        ).toBeInTheDocument();
+        // One rendered message per buffered event, none of them dropped by a throw.
+        expect(screen.getAllByText('You received 0 USDC from stream #5')).toHaveLength(3);
+    });
+
+    it('formats integer amounts with the token default decimals', async () => {
+        mockStream({ events: [amountEvent('1234500007')] });
+        render(<NotificationDropdown publicKey={PUBLIC_KEY} />);
+        await flush();
+
+        await openDropdown();
+
+        expect(
+            await screen.findByText('You received 123.4500007 USDC from stream #5'),
+        ).toBeInTheDocument();
+    });
+
+    it('marks buffered notifications as read the moment the dropdown opens', async () => {
+        mockStream({ events: [amountEvent('10000000000', 'created')] });
+        render(<NotificationDropdown publicKey={PUBLIC_KEY} />);
+        await flush();
+        expect(bell()).toHaveAccessibleName('Notifications, 1 unread');
+
+        // Open and immediately close again: the read-marking must have happened
+        // on the open transition, not only once the closure settles.
+        await userEvent.click(bell());
+        await userEvent.click(bell());
+        await flush();
+
+        expect(screen.queryByRole('dialog', { name: 'Notifications' })).not.toBeInTheDocument();
+        expect(bell()).toHaveAccessibleName('Notifications');
+    });
+});
