@@ -166,11 +166,11 @@ jobs:
               `Database: ephemeral \`flowfi_preview_pr_${pr}\` migrated + seeded with demo streams/users.`,
               `Closing this PR deallocates all preview resources automatically.`,
             ].join('\n');
-            github.rest.issues.createComment({
+            await github.rest.issues.createComment({
               owner: context.repo.owner,
               repo: context.repo.repo,
               issue_number: pr,
               body,
             });
         env:
-          FRONTEND_PREVIEW_URL: ${{ steps.publish.outputs.preview_url }}
+          FRONTEND_PREVIEW_URL: https://flowfi-pr-${{ github.event.pull_request.number }}.vercel.app
