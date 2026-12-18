@@ -28,8 +28,9 @@
 //! key — see the SDK's `soroban_sdk::storage::Instance`, whose `extend_ttl` is
 //! keyed on nothing because there is only one instance entry.
 //!
-//! Only [`DataKey::Stream`] lives in persistent storage, which is where the
-//! per-entry rent cost is actually incurred.
+//! [`DataKey::Stream`] and the per-stream auxiliary keys (milestones,
+//! attestation IDs, position metadata) live in persistent storage, which is
+//! where the per-entry rent cost is actually incurred.
 //!
 //! # TTL bump semantics
 //!
@@ -48,19 +49,26 @@
 //!
 //! # Which operations bump
 //!
-//! Bumps happen on the **write** paths only, so renewal rides along with normal
-//! stream traffic without a keeper cron:
+//! Renewal rides along with normal stream traffic, so no keeper cron is
+//! needed. Per-stream persistent entries are bumped on **both read and write**,
+//! in line with ADR 0001 rule 1:
 //!
-//! - [`save_stream`] bumps its own [`DataKey::Stream`] key (per-entry).
+//! - [`save_stream`] and [`try_load_stream`] (and therefore [`load_stream`])
+//!   bump the [`DataKey::Stream`] key they touch. Every read-only stream query
+//!   (`get_stream`, `get_claimable_amount`, …) therefore renews the record,
+//!   and `extend_stream_ttl` is nothing more than a `load_stream`.
+//! - The per-stream auxiliary entries — conditional milestones, attestation
+//!   IDs and position metadata — are likewise bumped by their load and save
+//!   helpers.
 //! - [`save_config`] and [`next_stream_id`] bump the shared instance entry.
 //!
-//! The read paths ([`load_stream`], [`try_load_stream`], [`load_config`],
-//! [`try_load_config`], the version and hash getters) do **not** bump, and
-//! neither do [`save_contract_version`], [`save_recorded_wasm_hash`], or
-//! [`remove_stream`]. Note that ADR 0001 rule 1 describes reads as bumping too;
-//! the code here does not, and this module is the authoritative record of the
-//! shipped behavior. Reads still transitively renew a stream, because the
-//! entrypoints that call them almost always write the record back.
+//! The instance reads ([`load_config`], [`try_load_config`], the version and
+//! hash getters) do **not** bump, and neither do [`save_contract_version`],
+//! [`save_recorded_wasm_hash`], or [`remove_stream`].
+//!
+//! A bump is a no-op while the entry still has more than
+//! [`PERSISTENT_LIFETIME_THRESHOLD`] ledgers left, so bumping on read only
+//! costs rent when renewal is actually due.
 
 use soroban_sdk::{Address, BytesN, Env, Map, Symbol, TryFromVal, Val, Vec};
 
@@ -189,9 +197,9 @@ pub fn bump_position_ttl(env: &Env, key: &StorageKey) {
 /// **Key:** `DataKey::Stream(stream_id)` in persistent storage. This is the
 /// only key in the contract that incurs per-entry rent.
 ///
-/// **TTL:** No bump. See the module-level "Which operations bump" section; the
-/// entrypoints that read a stream generally write it back through
-/// [`save_stream`] in the same invocation, which is what renews it.
+/// **TTL:** Bumps the entry, through [`try_load_stream`], when it exists. See
+/// the module-level "Which operations bump" section; `extend_stream_ttl`
+/// relies on this to renew a stream without writing it.
 ///
 /// A pre-v2 record has no `schedule` field, so decoding it as the current
 /// [`Stream`] fails. Rather than bricking escrowed funds after an in-place code
@@ -307,8 +315,10 @@ pub fn save_attested_ids(env: &Env, stream_id: u64, ids: &Vec<BytesN<32>>) {
 ///
 /// **Key:** `DataKey::Stream(stream_id)` in persistent storage.
 ///
-/// **TTL:** No bump. As with [`load_stream`], renewal comes from the
-/// [`save_stream`] that typically follows in the same invocation.
+/// **TTL:** Bumps the entry to [`PERSISTENT_BUMP_AMOUNT`] ledgers when it has
+/// fallen below [`PERSISTENT_LIFETIME_THRESHOLD`], whenever the key exists —
+/// including when the stored value turns out to be undecodable. A missing key
+/// is not bumped. This is what lets read-only queries keep a stream alive.
 ///
 /// `None` covers three distinct cases that are deliberately not distinguished:
 /// the key is absent, the stored value is corrupt (an unrecognized field
