@@ -225,9 +225,25 @@ describe('FlowFiClient', () => {
       { sender: 'GSENDER', recipient: 'GRECIP', tokenAddress: 'CTOKEN', amount: 1000n, duration: 100 },
       signer,
     );
-    expect(res.streamId).toBe(7n);
+    // The ID is the `create_stream` return value carried by the submission (#1977).
+    expect(res.streamId).toBe(42n);
     expect(res.transactionHash).toBe('hash-1');
     expect(rpcClient.sent[0]).toContain('signed:');
+  });
+
+  it('falls back to resolving the stream ID from the hash when the submission has none', async () => {
+    const shim = mockRpc();
+    shim.sendTransaction = async function (xdr: string) {
+      this.sent.push(xdr);
+      return { transactionHash: 'hash-2' } as { transactionHash: string; returnValue: bigint };
+    };
+    const client = new FlowFiClient(CONFIG, { rpcClient: shim });
+    const signer = new CustomSigner('GSENDER', async (xdr) => `signed:${xdr}`);
+    const res = await client.createStream(
+      { sender: 'GSENDER', recipient: 'GRECIP', tokenAddress: 'CTOKEN', amount: 1000n, duration: 100 },
+      signer,
+    );
+    expect(res.streamId).toBe(7n);
   });
 
   it('validates create params', async () => {
