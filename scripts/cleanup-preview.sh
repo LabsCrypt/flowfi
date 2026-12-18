@@ -40,10 +40,12 @@ else
 fi
 
 if [[ -n "${NEON_API_KEY:-}" && -n "${NEON_PROJECT_ID:-}" ]]; then
+  command -v jq > /dev/null 2>&1 || { echo "jq is required for Neon cleanup" >&2; exit 1; }
   echo "Deleting Neon branch preview-pr-${PR}..."
-  BRANCH_ID=$(curl --silent -H "Authorization: Bearer ${NEON_API_KEY}" \
-    "https://console.neon.tech/api/v2/projects/${NEON_PROJECT_ID}/branches" | \
-    grep -o "\"id\":\"[^\"]*\"[^}]*preview-pr-${PR}[^}]*" | head -n1 | cut -d'"' -f4 || true)
+  BRANCH_ID=$(curl --silent --fail --show-error \
+    -H "Authorization: Bearer ${NEON_API_KEY}" \
+    "https://console.neon.tech/api/v2/projects/${NEON_PROJECT_ID}/branches" |
+    jq -r --arg branch "preview-pr-${PR}" '.branches[] | select(.name == $branch) | .id' | head -n1 || true)
   if [[ -n "${BRANCH_ID:-}" ]]; then
     curl --silent --fail --show-error -X DELETE \
       -H "Authorization: Bearer ${NEON_API_KEY}" \
