@@ -18,6 +18,7 @@ vi.mock('../src/lib/prisma.js', () => ({
     streamEvent: {
       create: vi.fn(),
       findMany: vi.fn(),
+      findFirst: vi.fn(),
       count: vi.fn(),
     },
   },
@@ -109,6 +110,28 @@ describe("Stream Controller", () => {
 
       expect(res.status).toHaveBeenCalledWith(201);
       expect(prisma.stream.upsert).toHaveBeenCalled();
+    });
+
+    it('rejects reactivation of a cancelled stream (#2002)', async () => {
+      (prisma.stream.findUnique as any).mockResolvedValue(null);
+      (sorobanService.getStreamFromChain as any).mockResolvedValue({
+        streamId: 123n,
+        sender: 'GSENDER',
+        recipient: 'GRECIPIENT',
+        tokenAddress: 'T1',
+        ratePerSecond: '10',
+        depositedAmount: '1000',
+        withdrawnAmount: '0',
+        startTime: 1622505600,
+        isActive: true,
+      });
+      (prisma.streamEvent.findFirst as any).mockResolvedValue({ id: 'event-1' });
+
+      await createStream(req as Request, res as Response);
+
+      expect(res.status).toHaveBeenCalledWith(409);
+      expect(prisma.stream.upsert).not.toHaveBeenCalled();
+      (prisma.streamEvent.findFirst as any).mockResolvedValue(undefined);
     });
 
     it('rejects a stream id that is not confirmed on-chain', async () => {
