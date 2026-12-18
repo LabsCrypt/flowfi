@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import React, { useCallback, useState } from "react";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
@@ -181,5 +181,76 @@ describe("WalletModal keyboard accessibility", () => {
     await user.keyboard("{Escape}");
 
     expect(screen.getByRole("dialog")).toBeInTheDocument();
+  });
+});
+
+describe("WalletModal Freighter detection under React StrictMode", () => {
+  beforeEach(() => {
+    document.body.style.overflow = "";
+    useWalletMock.mockReturnValue({
+      wallets: [
+        {
+          id: "freighter",
+          name: "Freighter",
+          badge: "Extension",
+          description: "Direct browser wallet.",
+        },
+      ],
+      status: "disconnected",
+      selectedWalletId: null,
+      errorMessage: null,
+      connect: vi.fn(),
+      clearError: vi.fn(),
+    });
+  });
+
+  afterEach(() => {
+    vi.clearAllMocks();
+    document.body.style.overflow = "";
+  });
+
+  it("detects Freighter as installed under StrictMode (double-invoke does not permanently set cancelled)", async () => {
+    const { isConnected } = await import("@stellar/freighter-api");
+    vi.mocked(isConnected).mockResolvedValue({ isConnected: true } as Awaited<ReturnType<typeof isConnected>>);
+
+    render(
+      <React.StrictMode>
+        <ModalHarness />
+      </React.StrictMode>,
+    );
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: /open wallet modal/i }));
+
+    // The Connect button should be rendered (not "Install Freighter") because
+    // the local `cancelled` flag is reset on each effect run, so the second
+    // StrictMode invocation correctly detects the extension.
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: /connect freighter/i }),
+      ).toBeInTheDocument();
+    });
+    expect(
+      screen.queryByRole("link", { name: /install freighter/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("does not throw an unhandled rejection when isConnected rejects", async () => {
+    const { isConnected } = await import("@stellar/freighter-api");
+    vi.mocked(isConnected).mockRejectedValue(new Error("extension unavailable"));
+
+    const user = userEvent.setup();
+    render(<ModalHarness />);
+    await user.click(screen.getByRole("button", { name: /open wallet modal/i }));
+
+    // After 10 failed attempts the modal falls back to showing the install link.
+    await waitFor(
+      () => {
+        expect(
+          screen.getByRole("link", { name: /install freighter/i }),
+        ).toBeInTheDocument();
+      },
+      { timeout: 2000 },
+    );
   });
 });

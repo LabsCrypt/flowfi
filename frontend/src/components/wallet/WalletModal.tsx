@@ -44,16 +44,25 @@ export function WalletModal({ onClose }: WalletModalProps) {
 
   // The Freighter extension injects itself asynchronously.
   // We need to poll briefly after mount to reliably detect it.
-  const cancelled = React.useRef(false);
   useEffect(() => {
+    let cancelled = false;
     let attempts = 0;
     const interval = setInterval(async () => {
-      const res = await isConnected();
-      if (cancelled.current) return;
-      if (res.isConnected) {
-        setFreighterInstalled(true);
-        clearInterval(interval);
-      } else {
+      try {
+        const res = await isConnected();
+        if (cancelled) return;
+        if (res.isConnected) {
+          setFreighterInstalled(true);
+          clearInterval(interval);
+        } else {
+          attempts++;
+          if (attempts >= 10) {
+            setFreighterInstalled(false);
+            clearInterval(interval);
+          }
+        }
+      } catch {
+        if (cancelled) return;
         attempts++;
         if (attempts >= 10) {
           setFreighterInstalled(false);
@@ -63,7 +72,7 @@ export function WalletModal({ onClose }: WalletModalProps) {
     }, 100);
 
     return () => {
-      cancelled.current = true;
+      cancelled = true;
       clearInterval(interval);
     };
   }, []);
