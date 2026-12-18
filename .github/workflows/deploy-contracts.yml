@@ -93,7 +93,7 @@ jobs:
             echo "ERROR: optimized WASM exceeds 64KB budget ($SIZE bytes)"
             exit 1
           fi
-          echo "WASM_WASM_PATH=$WASM" >> $GITHUB_ENV
+          echo "WASM_PATH=$WASM" >> "$GITHUB_ENV"
 
       - name: Deploy & Initialize Contract
         run: ./scripts/deploy.sh --network "$NETWORK"
@@ -103,14 +103,14 @@ jobs:
         run: |
           set -euo pipefail
           CONTRACT_ID=$(jq -r --arg net "$NETWORK" '.[$net].contractId' deployment-info.json)
-          echo "contract_id=$CONTRACT_ID" >> $GITHUB_OUTPUT
-          echo "deployment-json=$(jq -c . deployment-info.json)" >> $GITHUB_OUTPUT
+          echo "contract_id=$CONTRACT_ID" >> "$GITHUB_OUTPUT"
+          echo "deployment-json=$(jq -c . deployment-info.json)" >> "$GITHUB_OUTPUT"
 
       - name: Emit Deployment Summary
         if: always()
         env:
           CONTRACT_ID: ${{ steps.contract.outputs.contract_id }}
-          WASM_PATH: ${{ env.WASM_WASM_PATH }}
+          WASM_PATH: ${{ env.WASM_PATH }}
           DEPLOYMENT_JSON: ${{ steps.contract.outputs.deployment-json }}
         run: |
           {
@@ -140,9 +140,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: stream-contract-${{ env.NETWORK }}
-          # Same directory the Build & Optimize step writes to, and the same one
-          # ci.yml uploads from.
-          path: contracts/target/wasm32-unknown-unknown/release/*.optimized.wasm
+          path: contracts/target/wasm32-unknown-unknown/release/stream_contract.optimized.wasm
           if-no-files-found: error
 
       - name: Upload Deployment Info

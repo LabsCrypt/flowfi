@@ -3,8 +3,28 @@
 import React, { useState, useEffect, useCallback, useRef } from "react";
 import { useRouter } from "next/navigation";
 import { useStreamEvents } from "@/hooks/useStreamEvents";
-import { formatAmount } from "@/utils/amount";
+import { formatAmount, getDefaultTokenDecimals } from "@/utils/amount";
+import { logger } from "@/lib/logger";
 import { Button } from "./ui/Button";
+
+/**
+ * Parse an SSE payload amount into a display value without throwing.
+ *
+ * This component lives in the root layout's navbar, so a single malformed
+ * amount (decimal string, exponent notation, or garbage) would otherwise
+ * crash the whole app. Amounts that cannot be parsed degrade to "0".
+ */
+const formatAmountSafe = (amount: unknown, tokenSymbol: string): string => {
+    const decimals = getDefaultTokenDecimals(tokenSymbol);
+    const raw = typeof amount === "string" ? amount.trim() : "";
+    if (!raw) return "0";
+    try {
+        return formatAmount(BigInt(raw), decimals);
+    } catch {
+        logger.warn("NotificationDropdown: ignoring malformed SSE amount:", raw);
+        return "0";
+    }
+};
 
 interface NotificationDropdownProps {
     publicKey: string;
@@ -40,9 +60,8 @@ export const NotificationDropdown: React.FC<NotificationDropdownProps> = ({ publ
     const formatEventMessage = useCallback((event: { type: string; data?: Record<string, unknown> }): string => {
         const data = (event.data || {}) as Record<string, unknown>;
         const streamId = (data.streamId as number) || 0;
-        const amountStr = (data.amount as string) || "0";
-        const amount = amountStr ? formatAmount(BigInt(amountStr), 7) : "0";
         const tokenSymbol = (data.tokenSymbol as string) || "USDC";
+        const amount = formatAmountSafe(data.amount, tokenSymbol);
         const eventType = event.type.toLowerCase();
 
         switch (eventType) {
@@ -171,13 +190,18 @@ export const NotificationDropdown: React.FC<NotificationDropdownProps> = ({ publ
     }, [isOpen]);
 
     const handleDropdownOpen = useCallback(() => {
-        setIsOpen((prev) => !prev);
+        // Read the toggled state from the ref instead of the render closure:
+        // the updater form of setIsOpen cannot run the read-marking side
+        // effects below without making them impure.
+        const next = !isOpenRef.current;
+        isOpenRef.current = next;
+        setIsOpen(next);
 
-        if (!isOpen) {
+        if (next) {
             setUnreadCount(0);
             setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
         }
-    }, [isOpen]);
+    }, []);
 
     return (
         <div className="relative" ref={containerRef}>

@@ -36,5 +36,20 @@
   "offline.lastSynced": "Offline (Last synced {time})",
   "offline.justNow": "just now",
   "offline.minutesAgo": "{count} mins ago",
-  "offline.never": "never"
+  "offline.never": "never",
+  "activity.title": "Stream Activity",
+  "activity.subtitle": "Track all your incoming and outgoing payment stream events.",
+  "activity.exportCsv": "Export CSV",
+  "activity.tabsLabel": "Filter stream activity by event type",
+  "activity.tab.all": "All",
+  "activity.tab.created": "Created",
+  "activity.tab.withdrawals": "Withdrawals",
+  "activity.tab.topUps": "Top-ups",
+  "activity.tab.cancellations": "Cancellations",
+  "activity.tab.pausedResumed": "Paused/Resumed",
+  "activity.loadMore": "Load More Activity",
+  "activity.retry": "Retry",
+  "activity.accessDenied": "Access Denied",
+  "activity.connectWallet": "Please connect your wallet to view your stream history.",
+  "activity.error": "Failed to fetch activity. Please try again."
 }

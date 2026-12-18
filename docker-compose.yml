@@ -28,7 +28,7 @@ services:
   # client connections without exhausting Postgres' own connection limit. The
   # backend connects through this service (see DATABASE_URL below).
   pgbouncer:
-    image: edoburu/pgbouncer:v1.24.1-p1
+    image: edoburu/pgbouncer:v1.24.1-p1@sha256:3db3d7223e93af52b4116f642951a1a5fa44702a88c2a59cf7562cac19320c9e
     container_name: flowfi-pgbouncer
     environment:
       DB_HOST: postgres
@@ -82,7 +82,7 @@ services:
   # image build. The command is passed as an exec-form argv list so no shell
   # quoting is involved and compose/runtime agree byte-for-byte.
   mock-soroban-rpc:
-    image: node:20-alpine
+    image: node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400
     container_name: flowfi-mock-soroban-rpc
     working_dir: /app
     command:

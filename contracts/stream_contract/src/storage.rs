@@ -28,8 +28,9 @@
 //! key — see the SDK's `soroban_sdk::storage::Instance`, whose `extend_ttl` is
 //! keyed on nothing because there is only one instance entry.
 //!
-//! Only [`DataKey::Stream`] lives in persistent storage, which is where the
-//! per-entry rent cost is actually incurred.
+//! [`DataKey::Stream`] and the per-stream auxiliary keys (milestones,
+//! attestation IDs, position metadata) live in persistent storage, which is
+//! where the per-entry rent cost is actually incurred.
 //!
 //! # TTL bump semantics
 //!
@@ -48,21 +49,28 @@
 //!
 //! # Which operations bump
 //!
-//! Bumps happen on the **write** paths only, so renewal rides along with normal
-//! stream traffic without a keeper cron:
+//! Renewal rides along with normal stream traffic, so no keeper cron is
+//! needed. Per-stream persistent entries are bumped on **both read and write**,
+//! in line with ADR 0001 rule 1:
 //!
-//! - [`save_stream`] bumps its own [`DataKey::Stream`] key (per-entry).
+//! - [`save_stream`] and [`try_load_stream`] (and therefore [`load_stream`])
+//!   bump the [`DataKey::Stream`] key they touch. Every read-only stream query
+//!   (`get_stream`, `get_claimable_amount`, …) therefore renews the record,
+//!   and `extend_stream_ttl` is nothing more than a `load_stream`.
+//! - The per-stream auxiliary entries — conditional milestones, attestation
+//!   IDs and position metadata — are likewise bumped by their load and save
+//!   helpers.
 //! - [`save_config`] and [`next_stream_id`] bump the shared instance entry.
 //!
-//! The read paths ([`load_stream`], [`try_load_stream`], [`load_config`],
-//! [`try_load_config`], the version and hash getters) do **not** bump, and
-//! neither do [`save_contract_version`], [`save_recorded_wasm_hash`], or
-//! [`remove_stream`]. Note that ADR 0001 rule 1 describes reads as bumping too;
-//! the code here does not, and this module is the authoritative record of the
-//! shipped behavior. Reads still transitively renew a stream, because the
-//! entrypoints that call them almost always write the record back.
+//! The instance reads ([`load_config`], [`try_load_config`], the version and
+//! hash getters) do **not** bump, and neither do [`save_contract_version`],
+//! [`save_recorded_wasm_hash`], or [`remove_stream`].
+//!
+//! A bump is a no-op while the entry still has more than
+//! [`PERSISTENT_LIFETIME_THRESHOLD`] ledgers left, so bumping on read only
+//! costs rent when renewal is actually due.
 
-use soroban_sdk::{Address, Env, Map, Symbol, TryFromVal, Val, Vec};
+use soroban_sdk::{Address, BytesN, Env, Map, Symbol, TryFromVal, Val, Vec};
 
 /// Minimum ledgers remaining before a persistent entry is renewed.
 ///
@@ -91,8 +99,8 @@ pub const INSTANCE_BUMP_AMOUNT: u32 = 518_400;
 
 use crate::errors::StreamError;
 use crate::types::{
-    DataKey, DisputeStatus, LegacyProtocolConfig, LegacyStream, PositionRole, ProtocolConfig,
-    ProtocolFeeConfig, StorageKey, Stream, StreamPositionMetadata, VestingSchedule,
+    ConditionalMilestone, DataKey, DisputeStatus, LegacyProtocolConfig, LegacyStream, PositionRole,
+    ProtocolConfig, ProtocolFeeConfig, StorageKey, Stream, StreamPositionMetadata, VestingSchedule,
 };
 
 // ─── Version-Tolerant Decoding ────────────────────────────────────────────────
@@ -189,9 +197,9 @@ pub fn bump_position_ttl(env: &Env, key: &StorageKey) {
 /// **Key:** `DataKey::Stream(stream_id)` in persistent storage. This is the
 /// only key in the contract that incurs per-entry rent.
 ///
-/// **TTL:** No bump. See the module-level "Which operations bump" section; the
-/// entrypoints that read a stream generally write it back through
-/// [`save_stream`] in the same invocation, which is what renews it.
+/// **TTL:** Bumps the entry, through [`try_load_stream`], when it exists. See
+/// the module-level "Which operations bump" section; `extend_stream_ttl`
+/// relies on this to renew a stream without writing it.
 ///
 /// A pre-v2 record has no `schedule` field, so decoding it as the current
 /// [`Stream`] fails. Rather than bricking escrowed funds after an in-place code
@@ -244,39 +252,73 @@ pub fn remove_stream(env: &Env, stream_id: u64) {
         .remove(&DataKey::Stream(stream_id));
 }
 
-/// Removes the position metadata for a pruned stream.
-///
-/// **Keys:** [`DataKey::StreamPosition(stream_id, role)`] in persistent storage,
-/// one per [`PositionRole`]. Positions are keyed by role, so both entries have
-/// to go: leaving one behind keeps paying rent for a stream that no longer
-/// exists.
-pub fn remove_position_metadata(env: &Env, stream_id: u64) {
-    let storage = env.storage().persistent();
-    storage.remove(&DataKey::StreamPosition(stream_id, PositionRole::Sender));
-    storage.remove(&DataKey::StreamPosition(stream_id, PositionRole::Recipient));
+/// Removes every per-stream auxiliary entry that outlives the stream record:
+/// conditional milestones, consumed attestation IDs and both position
+/// metadata entries (#1972). Missing keys are ignored, so this is safe to
+/// call for any stream shape.
+pub fn remove_stream_aux(env: &Env, stream_id: u64) {
+    let persistent = env.storage().persistent();
+    persistent.remove(&DataKey::ConditionalMilestones(stream_id));
+    persistent.remove(&DataKey::AttestedIds(stream_id));
+    persistent.remove(&DataKey::StreamPosition(stream_id, PositionRole::Sender));
+    persistent.remove(&DataKey::StreamPosition(stream_id, PositionRole::Recipient));
 }
 
-/// Removes the conditional-stream bookkeeping for a pruned stream.
+/// Loads a conditional stream's milestone list.
 ///
-/// **Keys:** [`DataKey::ConditionalMilestones(stream_id)`] and
-/// [`DataKey::AttestedIds(stream_id)`] in instance storage. Both are written
-/// for every conditional stream and never expire on their own, so a closed
-/// stream would otherwise leave them in the shared instance entry forever.
-pub fn remove_conditional_metadata(env: &Env, stream_id: u64) {
-    env.storage()
-        .instance()
-        .remove(&DataKey::ConditionalMilestones(stream_id));
-    env.storage()
-        .instance()
-        .remove(&DataKey::AttestedIds(stream_id));
+/// **Key:** `DataKey::ConditionalMilestones(stream_id)` in persistent storage
+/// (per-stream data must not bloat the shared instance entry). **TTL:** bumped
+/// on read.
+pub fn load_conditional_milestones(env: &Env, stream_id: u64) -> Option<Vec<ConditionalMilestone>> {
+    let key = DataKey::ConditionalMilestones(stream_id);
+    let milestones = env.storage().persistent().get(&key);
+    if milestones.is_some() {
+        bump_position_ttl(env, &key);
+    }
+    milestones
+}
+
+/// Persists a conditional stream's milestone list and renews its TTL.
+pub fn save_conditional_milestones(
+    env: &Env,
+    stream_id: u64,
+    milestones: &Vec<ConditionalMilestone>,
+) {
+    let key = DataKey::ConditionalMilestones(stream_id);
+    env.storage().persistent().set(&key, milestones);
+    bump_position_ttl(env, &key);
+}
+
+/// Loads the attestation IDs already consumed by a conditional stream.
+///
+/// **Key:** `DataKey::AttestedIds(stream_id)` in persistent storage. **TTL:**
+/// bumped on read. Returns an empty list when absent.
+pub fn load_attested_ids(env: &Env, stream_id: u64) -> Vec<BytesN<32>> {
+    let key = DataKey::AttestedIds(stream_id);
+    match env.storage().persistent().get(&key) {
+        Some(ids) => {
+            bump_position_ttl(env, &key);
+            ids
+        }
+        None => Vec::new(env),
+    }
+}
+
+/// Persists a conditional stream's consumed attestation IDs and renews its TTL.
+pub fn save_attested_ids(env: &Env, stream_id: u64, ids: &Vec<BytesN<32>>) {
+    let key = DataKey::AttestedIds(stream_id);
+    env.storage().persistent().set(&key, ids);
+    bump_position_ttl(env, &key);
 }
 
 /// Returns the stream if it exists, `None` otherwise (used by read-only queries).
 ///
 /// **Key:** `DataKey::Stream(stream_id)` in persistent storage.
 ///
-/// **TTL:** No bump. As with [`load_stream`], renewal comes from the
-/// [`save_stream`] that typically follows in the same invocation.
+/// **TTL:** Bumps the entry to [`PERSISTENT_BUMP_AMOUNT`] ledgers when it has
+/// fallen below [`PERSISTENT_LIFETIME_THRESHOLD`], whenever the key exists —
+/// including when the stored value turns out to be undecodable. A missing key
+/// is not bumped. This is what lets read-only queries keep a stream alive.
 ///
 /// `None` covers three distinct cases that are deliberately not distinguished:
 /// the key is absent, the stored value is corrupt (an unrecognized field

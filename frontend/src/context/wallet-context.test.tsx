@@ -500,6 +500,134 @@ describe('WalletProvider', () => {
     });
   });
 
+  describe('concurrent connect attempts', () => {
+    it('does not commit a session when disconnect runs while connect is pending', async () => {
+      const { connectWallet } = await import('@/lib/wallet');
+      let resolveConnect: (session: WalletSession) => void = () => {};
+      vi.mocked(connectWallet).mockImplementation(
+        () =>
+          new Promise<WalletSession>((resolve) => {
+            resolveConnect = resolve;
+          })
+      );
+
+      const { result } = renderHook(() => useWallet(), {
+        wrapper: createWrapper(),
+      });
+      await waitFor(() => {
+        expect(result.current.isHydrated).toBe(true);
+      });
+
+      let connectPromise: Promise<void> | undefined;
+      act(() => {
+        connectPromise = result.current.connect('freighter');
+      });
+
+      act(() => {
+        result.current.disconnect();
+      });
+
+      await act(async () => {
+        resolveConnect(mockSession);
+        await connectPromise;
+      });
+
+      expect(result.current.status).toBe('idle');
+      expect(result.current.session).toBeNull();
+      expect(result.current.selectedWalletId).toBeNull();
+      expect(localStorage.getItem(STORAGE_KEY)).toBeNull();
+    });
+
+    it('does not let an earlier connect overwrite a later connect', async () => {
+      const { connectWallet } = await import('@/lib/wallet');
+      let resolveFirst: (session: WalletSession) => void = () => {};
+      let resolveSecond: (session: WalletSession) => void = () => {};
+      vi.mocked(connectWallet)
+        .mockImplementationOnce(
+          () =>
+            new Promise<WalletSession>((resolve) => {
+              resolveFirst = resolve;
+            })
+        )
+        .mockImplementationOnce(
+          () =>
+            new Promise<WalletSession>((resolve) => {
+              resolveSecond = resolve;
+            })
+        );
+
+      const laterSession: WalletSession = {
+        ...mockSession,
+        publicKey: 'GOTHER1234567890',
+      };
+
+      const { result } = renderHook(() => useWallet(), {
+        wrapper: createWrapper(),
+      });
+      await waitFor(() => {
+        expect(result.current.isHydrated).toBe(true);
+      });
+
+      let firstConnect: Promise<void> | undefined;
+      let secondConnect: Promise<void> | undefined;
+      act(() => {
+        firstConnect = result.current.connect('freighter');
+        secondConnect = result.current.connect('freighter');
+      });
+
+      await act(async () => {
+        resolveSecond(laterSession);
+        await secondConnect;
+      });
+
+      expect(result.current.session).toEqual(laterSession);
+      expect(localStorage.getItem(STORAGE_KEY)).toBe(JSON.stringify(laterSession));
+
+      await act(async () => {
+        resolveFirst(mockSession);
+        await firstConnect;
+      });
+
+      expect(result.current.session).toEqual(laterSession);
+      expect(localStorage.getItem(STORAGE_KEY)).toBe(JSON.stringify(laterSession));
+    });
+
+    it('does not report an obsolete connect failure after disconnect', async () => {
+      const { connectWallet } = await import('@/lib/wallet');
+      let rejectConnect: (error: Error) => void = () => {};
+      vi.mocked(connectWallet).mockImplementation(
+        () =>
+          new Promise<WalletSession>((_, reject) => {
+            rejectConnect = reject;
+          })
+      );
+
+      const { result } = renderHook(() => useWallet(), {
+        wrapper: createWrapper(),
+      });
+      await waitFor(() => {
+        expect(result.current.isHydrated).toBe(true);
+      });
+
+      let connectPromise: Promise<void> | undefined;
+      act(() => {
+        connectPromise = result.current.connect('freighter');
+      });
+
+      act(() => {
+        result.current.disconnect();
+      });
+
+      await act(async () => {
+        rejectConnect(new Error('Popup closed'));
+        await connectPromise;
+      });
+
+      expect(result.current.status).toBe('idle');
+      expect(result.current.errorMessage).toBeNull();
+    });
+  });
+
   describe('useWallet outside provider', () => {
     it('should throw when used outside WalletProvider', () => {
       const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});

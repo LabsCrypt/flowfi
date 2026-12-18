@@ -3,9 +3,11 @@ import { prisma } from '../lib/prisma.js';
 import { getPublisher } from '../lib/redis.js';
 import { rpcPool } from '../lib/rpc-pool.js';
 import { ApiError } from '../lib/api-error.js';
+import logger from '../logger.js';
 
 const CACHE_TTL_SECONDS = 24 * 60 * 60;
 const CACHE_PREFIX = 'token-registry:v1';
+const MAX_HORIZON_PAGES = 10;
 export type TokenMetadata = {
   id: string; contractAddress: string; symbol: string; name: string; decimals: number;
   iconUrl: string | null; issuerAddress: string | null; isVerified: boolean; createdAt: Date; updatedAt: Date;
@@ -37,8 +39,10 @@ async function resolveSac(address: string, symbol: string): Promise<{ symbol: st
   const baseUrl = process.env.STELLAR_HORIZON_URL; if (!baseUrl) return null;
   // Compare deterministic SAC contract IDs derived from Horizon asset records.
   let next: string | null = `${baseUrl.replace(/\/$/, '')}/assets?asset_code=${encodeURIComponent(symbol)}&limit=200&order=asc`;
-  while (next) {
-    const response = await fetch(next); if (!response.ok) throw new Error(`Horizon lookup failed (${response.status})`);
+  let pageCount = 0;
+  while (next && pageCount < MAX_HORIZON_PAGES) {
+    pageCount += 1;
+    const response = await fetch(next, { signal: AbortSignal.timeout(5000) }); if (!response.ok) throw new Error(`Horizon lookup failed (${response.status})`);
     const page = await response.json() as {
       _links?: { next?: { href?: string } };
       _embedded?: { records?: Array<{ asset_code: string; asset_issuer: string }> };
@@ -49,6 +53,12 @@ async function resolveSac(address: string, symbol: string): Promise<{ symbol: st
       } catch { /* Skip malformed Horizon records. */ }
     }
     const candidate = page._links?.next?.href; next = candidate && candidate !== next ? candidate : null;
+  }
+  if (next) {
+    logger.warn(`[TokenRegistry] Horizon lookup stopped after ${MAX_HORIZON_PAGES} pages`, {
+      address,
+      symbol,
+    });
   }
   return null;
 }
@@ -85,7 +95,11 @@ export async function getTokenMetadata(address: string): Promise<TokenMetadata> 
       update: { symbol: sac?.symbol ?? symbolValue.trim(), name, decimals, issuerAddress: sac?.issuerAddress ?? null },
     });
     await redisSet(metadata); return metadata;
-  } catch {
+  } catch (error) {
+    logger.warn('[TokenRegistry] Token metadata resolution failed', {
+      address,
+      error,
+    });
     throw new ApiError(502, 'token_resolution_failed', 'Unable to resolve token metadata from the Stellar network');
   }
 }

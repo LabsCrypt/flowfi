@@ -117,14 +117,14 @@ docker compose down -v
 
 ```bash
 cd frontend
-npm install
+npm ci --prefix ..
 npm run dev
 ```
 ### Backend (Manual)
 
 ```bash
 cd backend
-npm install
+npm ci --prefix ..
 npm run dev
 ```
 
@@ -275,7 +275,7 @@ Environment files (import alongside the collection):
 `GET /events/subscribe` streams `text/event-stream` data and keeps the connection open. Postman buffers the response — use *Send and Download* to capture it, or test interactively with:
 
 ```bash
-curl -N --no-buffer 'http://localhost:3001/events/subscribe?all=true'
+curl -N --no-buffer -H "Authorization: Bearer <JWT>" 'http://localhost:3001/v1/events/subscribe?all=true'
 ```
 
 Or open `backend/test-sse-client.html` directly in a browser.
@@ -326,4 +326,4 @@ This project follows the [all-contributors](https://github.com/all-contributors/
 ## License
 
 MIT.
-# ci fix
+

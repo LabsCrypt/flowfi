@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { ApiError } from '../src/lib/api-error.js';
 import type { TokenMetadata } from '../src/services/token-registry.service.js';
 
@@ -21,6 +21,13 @@ const mockRpcPool = vi.hoisted(() => ({
   execute: vi.fn(),
 }));
 
+const mockLogger = vi.hoisted(() => ({
+  info: vi.fn(),
+  error: vi.fn(),
+  warn: vi.fn(),
+  debug: vi.fn(),
+}));
+
 vi.mock('../src/lib/prisma.js', () => ({
   prisma: mockPrisma,
 }));
@@ -34,12 +41,7 @@ vi.mock('../src/lib/rpc-pool.js', () => ({
 }));
 
 vi.mock('../src/logger.js', () => ({
-  default: {
-    info: vi.fn(),
-    error: vi.fn(),
-    warn: vi.fn(),
-    debug: vi.fn(),
-  },
+  default: mockLogger,
 }));
 
 import {
@@ -62,11 +64,23 @@ const SAMPLE_METADATA: TokenMetadata = {
 };
 
 describe('token-registry.service', () => {
+  const fetchMock = vi.fn();
+  const originalHorizonUrl = process.env.STELLAR_HORIZON_URL;
+
   beforeEach(() => {
     vi.clearAllMocks();
     mockGetPublisher.mockReturnValue(mockRedis as any);
     mockRedis.get.mockResolvedValue(null);
     mockRedis.set.mockResolvedValue('OK');
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    if (originalHorizonUrl === undefined) {
+      delete process.env.STELLAR_HORIZON_URL;
+    } else {
+      process.env.STELLAR_HORIZON_URL = originalHorizonUrl;
+    }
   });
 
   describe('contract address validation', () => {
@@ -251,12 +265,50 @@ describe('token-registry.service', () => {
 
     it('throws 502 ApiError when RPC resolution fails', async () => {
       mockPrisma.tokenRegistry.findUnique.mockResolvedValue(null);
-      mockRpcPool.execute.mockRejectedValue(new Error('RPC node timeout'));
+      const error = new Error('RPC node timeout');
+      mockRpcPool.execute.mockRejectedValue(error);
 
       await expect(getTokenMetadata(VALID_ADDRESS)).rejects.toMatchObject({
         statusCode: 502,
         code: 'token_resolution_failed',
       });
+      expect(mockLogger.warn).toHaveBeenCalledWith(
+        '[TokenRegistry] Token metadata resolution failed',
+        { address: VALID_ADDRESS, error },
+      );
+    });
+
+    it('times out Horizon requests and caps pagination at ten pages', async () => {
+      process.env.STELLAR_HORIZON_URL = 'https://horizon.example';
+      vi.stubGlobal('fetch', fetchMock);
+      mockPrisma.tokenRegistry.findUnique.mockResolvedValue(null);
+      mockRpcPool.execute.mockImplementation(async (label: string) => {
+        if (label.includes('symbol')) return 'FLOW';
+        if (label.includes('decimals')) return 7;
+        if (label.includes('name')) return 'FlowFi Token';
+        return null;
+      });
+      mockPrisma.tokenRegistry.upsert.mockResolvedValue(SAMPLE_METADATA);
+      fetchMock.mockImplementation(async (url: string) => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          _links: { next: { href: `${url}&page=next` } },
+          _embedded: { records: [] },
+        }),
+      }));
+
+      await getTokenMetadata(VALID_ADDRESS);
+
+      expect(fetchMock).toHaveBeenCalledTimes(10);
+      expect(fetchMock).toHaveBeenCalledWith(
+        expect.stringContaining('/assets?asset_code=FLOW'),
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
+      );
+      expect(mockLogger.warn).toHaveBeenCalledWith(
+        '[TokenRegistry] Horizon lookup stopped after 10 pages',
+        { address: VALID_ADDRESS, symbol: 'FLOW' },
+      );
     });
   });
 

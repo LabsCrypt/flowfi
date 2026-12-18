@@ -42,6 +42,7 @@ import {
 } from '../src/middleware/compliance.middleware.js';
 import complianceRoutes from '../src/routes/v1/compliance.routes.js';
 import { prisma } from '../src/lib/prisma.js';
+import logger from '../src/logger.js';
 
 const USER = 'GAUTHENTICATEDORGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
 const CLEAN = 'GCLEANADDRESSAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
@@ -486,6 +487,50 @@ describe('Compliance screening middleware', () => {
     expect(res.status).toBe(201);
     expect(service.writeAuditLog).toHaveBeenCalledWith(
       expect.objectContaining({ eventType: 'SCREENING_ERROR' }),
+    );
+  });
+
+  it('still fails open when the screening-error audit write rejects', async () => {
+    const auditError = new Error('audit database unavailable');
+    const service = fakeService({
+      screenAddresses: vi.fn().mockRejectedValue(new ComplianceScreeningError('provider down')),
+      writeAuditLog: vi.fn().mockRejectedValue(auditError),
+    });
+    const app = buildApp(config({ failureMode: 'fail-open' }), service);
+
+    const res = await request(app).post('/streams').send({ sender: USER, recipient: CLEAN });
+
+    expect(res.status).toBe(201);
+    expect(logger.warn).toHaveBeenCalledWith(
+      '[Compliance] Audit log failed for stream.create',
+      expect.objectContaining({ error: auditError }),
+    );
+  });
+
+  it('still returns 403 when a blocked-screening audit write rejects', async () => {
+    const auditError = new Error('audit database unavailable');
+    const service = fakeService({
+      screenAddresses: vi.fn(async (addresses: string[]) =>
+        addresses.map<ScreeningResult>((address) => ({
+          address,
+          isSanctioned: true,
+          riskScore: 100,
+          tags: ['OFAC'],
+          screenedAt: new Date(),
+          cached: false,
+        })),
+      ),
+      writeAuditLog: vi.fn().mockRejectedValue(auditError),
+    });
+    const app = buildApp(config(), service);
+
+    const res = await request(app).post('/streams').send({ sender: USER, recipient: CLEAN });
+
+    expect(res.status).toBe(403);
+    expect(res.body.error.code).toBe('COMPLIANCE_RESTRICTION');
+    expect(logger.warn).toHaveBeenCalledWith(
+      '[Compliance] Audit log failed for stream.create',
+      expect.objectContaining({ error: auditError }),
     );
   });
 });

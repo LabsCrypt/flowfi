@@ -123,20 +123,58 @@ export const SECONDS_PER_UNIT: Record<DurationUnit, bigint> = {
   months:  BigInt(2592000),
 };
 
-export function toDurationSeconds(value: string, unit: DurationUnit): bigint {
-  const parsed = parseFloat(value);
-  if (isNaN(parsed) || parsed <= 0) {
-    throw new SorobanCallError("Duration must be a positive number.", "InvalidAmount");
+interface ParsedDecimal {
+  whole: bigint;
+  fraction: string;
+}
+
+/**
+ * Parses a positive decimal string without IEEE-754 floating point (#2022).
+ * Accepts plain decimal notation such as "12", "12.5", "12." or ".5".
+ */
+function parsePositiveDecimal(value: string, label: string): ParsedDecimal {
+  const trimmed = value.trim();
+  if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(trimmed)) {
+    throw new SorobanCallError(`${label} must be a positive number.`, "InvalidAmount");
   }
-  return BigInt(Math.round(parsed)) * SECONDS_PER_UNIT[unit];
+  const [wholeRaw = "0", fractionRaw = ""] = trimmed.split(".");
+  const whole = BigInt(wholeRaw || "0");
+  const fraction = fractionRaw.replace(/0+$/, "");
+  if (whole <= 0n && fraction.length === 0) {
+    throw new SorobanCallError(`${label} must be a positive number.`, "InvalidAmount");
+  }
+  return { whole, fraction };
+}
+
+export function toDurationSeconds(value: string, unit: DurationUnit): bigint {
+  const { whole, fraction } = parsePositiveDecimal(value, "Duration");
+  const perUnit = SECONDS_PER_UNIT[unit];
+  const scale = 10n ** BigInt(fraction.length);
+  const numerator = (whole * scale + BigInt(fraction || "0")) * perUnit;
+  const quotient = numerator / scale;
+  const remainder = numerator % scale;
+  return remainder * 2n >= scale ? quotient + 1n : quotient;
 }
 
 export function toBaseUnits(value: string, decimals = 7): bigint {
-  const parsed = parseFloat(value);
-  if (isNaN(parsed) || parsed <= 0) {
+  if (!Number.isInteger(decimals) || decimals < 0) {
     throw new SorobanCallError("Amount must be a positive number.", "InvalidAmount");
   }
-  return BigInt(Math.round(parsed * 10 ** decimals));
+  const { whole, fraction } = parsePositiveDecimal(value, "Amount");
+  const scale = 10n ** BigInt(decimals);
+
+  if (fraction.length <= decimals) {
+    const fractionValue = BigInt(fraction.padEnd(decimals, "0") || "0");
+    return whole * scale + fractionValue;
+  }
+
+  // More fractional digits than the token supports: round half-up using
+  // string digits, never floating point.
+  const kept = fraction.slice(0, decimals);
+  const nextDigit = fraction.charCodeAt(decimals) - 48;
+  const fractionValue = BigInt(kept.padEnd(decimals, "0") || "0");
+  const base = whole * scale + fractionValue;
+  return nextDigit >= 5 ? base + 1n : base;
 }
 
 export function fromBaseUnits(value: bigint | string, decimals = 7): string {

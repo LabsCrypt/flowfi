@@ -2,9 +2,12 @@
 
 import { useState } from 'react';
 import { PushNotificationToggle } from '@/components/notifications/PushNotificationToggle';
+import { useWallet } from '@/context/wallet-context';
+import { getApiBaseUrl } from '@/lib/api/_shared';
 
 export default function NotificationSettingsPage() {
-  const [address, setAddress] = useState('');
+  const { session } = useWallet();
+  const [address, setAddress] = useState(session?.publicKey ?? '');
   const [linkCode, setLinkCode] = useState<string | null>(null);
   const [discordUrl, setDiscordUrl] = useState('');
   const [status, setStatus] = useState<string | null>(null);
@@ -14,7 +17,7 @@ export default function NotificationSettingsPage() {
     setError(null);
     setLinkCode(null);
     try {
-      const res = await fetch('/api/v1/notifications/link-code', {
+      const res = await fetch(`${getApiBaseUrl()}/v1/notifications/link-code`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ address }),
@@ -31,7 +34,7 @@ export default function NotificationSettingsPage() {
     setError(null);
     setStatus(null);
     try {
-      const res = await fetch('/api/v1/notifications/discord', {
+      const res = await fetch(`${getApiBaseUrl()}/v1/notifications/discord`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ address, webhookUrl: discordUrl }),

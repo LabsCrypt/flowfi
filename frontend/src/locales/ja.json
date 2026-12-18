@@ -36,5 +36,20 @@
   "offline.lastSynced": "オフライン（最終同期：{time}）",
   "offline.justNow": "たった今",
   "offline.minutesAgo": "{count}分前",
-  "offline.never": "未同期"
+  "offline.never": "未同期",
+  "activity.title": "ストリームアクティビティ",
+  "activity.subtitle": "送受信したすべての支払いストリームのイベントを追跡します。",
+  "activity.exportCsv": "CSV をエクスポート",
+  "activity.tabsLabel": "イベントの種類でアクティビティを絞り込む",
+  "activity.tab.all": "すべて",
+  "activity.tab.created": "作成",
+  "activity.tab.withdrawals": "引き出し",
+  "activity.tab.topUps": "追加入金",
+  "activity.tab.cancellations": "キャンセル",
+  "activity.tab.pausedResumed": "一時停止/再開",
+  "activity.loadMore": "さらに読み込む",
+  "activity.retry": "再試行",
+  "activity.accessDenied": "アクセスが拒否されました",
+  "activity.connectWallet": "ウォレットを接続してストリーム履歴を表示してください。",
+  "activity.error": "アクティビティの取得に失敗しました。もう一度お試しください。"
 }

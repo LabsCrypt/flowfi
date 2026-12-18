@@ -148,24 +148,30 @@ export function complianceScreening(options: ComplianceMiddlewareOptions): Reque
       const isScreeningError = error instanceof ComplianceScreeningError;
       logger.error(
         `[Compliance] Screening failed for ${options.action}: ${(error as Error).message}`,
-        { action: options.action, screeningError: error instanceof ComplianceScreeningError },
+        { action: options.action, screeningError: isScreeningError },
       );
 
-      // Record the failure so operators can see screening outages in the audit trail.
       const screeningErrorIp = resolveClientIp(req);
-      await service.writeAuditLog({
-        eventType: 'SCREENING_ERROR',
-        action: options.action,
-        address: addresses.join(','),
-        ...(screeningErrorIp ? { ipAddress: screeningErrorIp } : {}),
-        riskScore: 0,
-        tags: [],
-        isSanctioned: false,
-        metadata: {
-          reason: (error as Error).message,
-          screeningError: isScreeningError,
-        },
-      });
+      try {
+        await service.writeAuditLog({
+          eventType: 'SCREENING_ERROR',
+          action: options.action,
+          address: addresses.join(','),
+          ...(screeningErrorIp ? { ipAddress: screeningErrorIp } : {}),
+          riskScore: 0,
+          tags: [],
+          isSanctioned: false,
+          metadata: {
+            reason: (error as Error).message,
+            screeningError: isScreeningError,
+          },
+        });
+      } catch (auditError) {
+        logger.warn(`[Compliance] Audit log failed for ${options.action}`, {
+          action: options.action,
+          error: auditError,
+        });
+      }
 
       if (config.failureMode === 'fail-closed') {
         sendApiError(
@@ -177,7 +183,6 @@ export function complianceScreening(options: ComplianceMiddlewareOptions): Reque
         return;
       }
 
-      // fail-open: let the request through, but it has already been audited.
       next();
       return;
     }
@@ -188,16 +193,23 @@ export function complianceScreening(options: ComplianceMiddlewareOptions): Reque
       const ipAddress = resolveClientIp(req);
 
       await Promise.all(
-        blocked.map((result) =>
-          service.writeAuditLog(
-            toAuditEvent(result, {
+        blocked.map(async (result) => {
+          try {
+            await service.writeAuditLog(
+              toAuditEvent(result, {
+                action: options.action,
+                eventType: 'SCREENING_BLOCKED',
+                ...(ipAddress ? { ipAddress } : {}),
+                metadata: { threshold: config.riskThreshold, provider: config.provider },
+              }),
+            );
+          } catch (error) {
+            logger.warn(`[Compliance] Audit log failed for ${options.action}`, {
               action: options.action,
-              eventType: 'SCREENING_BLOCKED',
-              ...(ipAddress ? { ipAddress } : {}),
-              metadata: { threshold: config.riskThreshold, provider: config.provider },
-            }),
-          ),
-        ),
+              error,
+            });
+          }
+        }),
       );
 
       sendApiError(

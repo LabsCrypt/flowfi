@@ -7,6 +7,7 @@ import {
   useEffect,
   useMemo,
   useReducer,
+  useRef,
 } from "react";
 import {
   SUPPORTED_WALLETS,
@@ -231,8 +232,23 @@ function removeStoredSession(): void {
   window.localStorage.removeItem(STORAGE_KEY);
 }
 
+async function purgeApiCaches(): Promise<void> {
+  if (typeof window === "undefined" || !("caches" in window)) {
+    return;
+  }
+
+  try {
+    const cacheNames = await caches.keys();
+    const apiCacheNames = cacheNames.filter((name) => name.startsWith("flowfi-api-"));
+    await Promise.all(apiCacheNames.map((name) => caches.delete(name)));
+  } catch {
+    // Silently fail if cache operations are not available
+  }
+}
+
 export function WalletProvider({ children }: { children: React.ReactNode }) {
   const [state, dispatch] = useReducer(walletReducer, INITIAL_STATE);
+  const connectAttemptRef = useRef(0);
 
   useEffect(() => {
     const existingSession = readStoredSession();
@@ -298,24 +314,33 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const connect = useCallback(async (walletId: WalletId) => {
+    const attempt = ++connectAttemptRef.current;
     dispatch({ type: "connect:start", walletId });
 
     try {
       const nextSession = await connectWallet(walletId);
+      if (attempt !== connectAttemptRef.current) return;
+      // Purge API caches when switching to a different account to prevent stale data.
+      if (state.session && state.session.publicKey !== nextSession.publicKey) {
+        void purgeApiCaches();
+      }
       dispatch({ type: "connect:success", session: nextSession });
       storeSession(nextSession);
     } catch (error) {
+      if (attempt !== connectAttemptRef.current) return;
       dispatch({
         type: "connect:error",
         message: toWalletErrorMessage(error),
       });
       removeStoredSession();
     }
-  }, []);
+  }, [state.session]);
 
   const disconnect = useCallback(() => {
+    connectAttemptRef.current += 1;
     dispatch({ type: "disconnect" });
     removeStoredSession();
+    void purgeApiCaches();
   }, []);
 
   const value = useMemo<WalletContextValue>(

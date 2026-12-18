@@ -66,18 +66,19 @@ use events::{
     StreamToppedUpEvent, TokensWithdrawnEvent,
 };
 use storage::{
-    bump_position_ttl, config_exists, get_contract_version, get_recorded_wasm_hash, load_config,
-    load_stream, load_stream_counter, next_stream_id, remove_conditional_metadata,
-    remove_position_metadata, remove_stream, save_config, save_contract_version, save_fee_config,
+    bump_position_ttl, config_exists, get_contract_version, get_recorded_wasm_hash,
+    load_attested_ids, load_conditional_milestones, load_config, load_stream, load_stream_counter,
+    next_stream_id, remove_stream, remove_stream_aux, save_attested_ids,
+    save_conditional_milestones, save_config, save_contract_version, save_fee_config,
     save_position_metadata, save_recorded_wasm_hash, save_stream, try_load_config,
     try_load_fee_config, try_load_position_metadata, try_load_positions_by_owner, try_load_stream,
 };
 use types::{
-    BatchStreamInput, ConditionalMilestone, DataKey, DexRouter, DisputeStatus, FeeRecipient,
-    OracleAsset, OracleClient, PositionRole, PositionSettlementStatus, ProtocolConfig,
-    ProtocolFeeConfig, Stream, StreamPositionMetadata, StreamStatus, UnlockCondition,
-    VestingSchedule, VestingStep, MAX_ALLOWED_FEE_BPS, MAX_BATCH_CREATE, MAX_BATCH_WITHDRAW,
-    MAX_CONDITIONAL_MILESTONES, MAX_VESTING_STEPS, ORACLE_PRICE_MAX_AGE_SECS,
+    BatchStreamInput, ConditionalMilestone, DexRouter, DisputeStatus, FeeRecipient, OracleAsset,
+    OracleClient, PositionRole, PositionSettlementStatus, ProtocolConfig, ProtocolFeeConfig,
+    Stream, StreamPositionMetadata, StreamStatus, UnlockCondition, VestingSchedule, VestingStep,
+    MAX_ALLOWED_FEE_BPS, MAX_BATCH_CREATE, MAX_BATCH_WITHDRAW, MAX_CONDITIONAL_MILESTONES,
+    MAX_VESTING_STEPS, ORACLE_PRICE_MAX_AGE_SECS,
 };
 
 /// Maximum allowed protocol fee: 1 000 bps = 10%.
@@ -623,7 +624,14 @@ impl StreamContract {
             if rate_per_second == 0 {
                 return Err(StreamError::InvalidRate);
             }
-            let cliff_time = input.cliff_duration.map(|duration| start_time + duration);
+            let cliff_time = match input.cliff_duration {
+                Some(duration) => Some(
+                    start_time
+                        .checked_add(duration)
+                        .ok_or(StreamError::ArithmeticOverflow)?,
+                ),
+                None => None,
+            };
 
             save_stream(
                 &env,
@@ -686,6 +694,7 @@ impl StreamContract {
     ///   later than `duration`.
     /// - `InvalidTokenAddress` — `token_address` is not a token contract.
     /// - `InvalidRate`         — the post-fee `amount / duration` rounds to zero.
+    /// - `ArithmeticOverflow`  — `start_time + cliff_duration` overflows `u64`.
     pub fn create_stream_with_cliff(
         env: Env,
         sender: Address,
@@ -708,6 +717,9 @@ impl StreamContract {
 
         let stream_id = next_stream_id(&env);
         let start_time = env.ledger().timestamp();
+        let cliff_time = start_time
+            .checked_add(cliff_duration)
+            .ok_or(StreamError::ArithmeticOverflow)?;
 
         let token_client = token::Client::new(&env, &token_address);
         let contract_address = env.current_contract_address();
@@ -732,7 +744,7 @@ impl StreamContract {
                 withdrawn_amount: 0,
                 start_time,
                 last_update_time: start_time,
-                cliff_time: Some(start_time + cliff_duration),
+                cliff_time: Some(cliff_time),
                 is_active: true,
                 paused: false,
                 paused_at: None,
@@ -813,11 +825,24 @@ impl StreamContract {
         save_stream(&env, stream_id, &stream);
 
         if settled_amount > 0 {
-            token::Client::new(&env, &stream.token_address).transfer(
-                &env.current_contract_address(),
-                &current_recipient,
-                &settled_amount,
-            );
+            // An allowance stream escrows nothing: the settled amount is pulled
+            // from the sender through the approval, never from the contract's
+            // pooled escrow (#1967).
+            let token_client = token::Client::new(&env, &stream.token_address);
+            if stream.is_allowance_based {
+                token_client.transfer_from(
+                    &env.current_contract_address(),
+                    &stream.sender,
+                    &current_recipient,
+                    &settled_amount,
+                );
+            } else {
+                token_client.transfer(
+                    &env.current_contract_address(),
+                    &current_recipient,
+                    &settled_amount,
+                );
+            }
         }
 
         env.events().publish(
@@ -839,7 +864,8 @@ impl StreamContract {
     /// Permissionless on purpose: anyone may pay to keep a stream's record alive,
     /// so a long-running stream cannot be archived out from under the people
     /// relying on it. Reading the record is the whole operation, because
-    /// `load_stream` renews the TTL of the entry it reads.
+    /// `load_stream` renews the TTL of the entry it reads (see the "Which
+    /// operations bump" section of `storage.rs`).
     ///
     /// # Errors
     /// - `StreamNotFound` — no stream exists with `stream_id`.
@@ -1331,7 +1357,9 @@ impl StreamContract {
                 }
             }
             previous_unlock_time = Some(step.unlock_time);
-            total = total.saturating_add(step.unlock_amount);
+            total = total
+                .checked_add(step.unlock_amount)
+                .ok_or(StreamError::ArithmeticOverflow)?;
         }
 
         if total != net_amount {
@@ -1371,7 +1399,9 @@ impl StreamContract {
                     return Err(StreamError::InvalidMilestone);
                 }
             }
-            total = total.saturating_add(m.amount);
+            total = total
+                .checked_add(m.amount)
+                .ok_or(StreamError::ArithmeticOverflow)?;
         }
         if total != net_amount {
             return Err(StreamError::VestingStepTotalMismatch);
@@ -1470,13 +1500,8 @@ impl StreamContract {
                 is_allowance_based: false,
             },
         );
-        env.storage()
-            .instance()
-            .set(&DataKey::ConditionalMilestones(stream_id), &milestones);
-        env.storage().instance().set(
-            &DataKey::AttestedIds(stream_id),
-            &Vec::<BytesN<32>>::new(&env),
-        );
+        save_conditional_milestones(&env, stream_id, &milestones);
+        save_attested_ids(&env, stream_id, &Vec::<BytesN<32>>::new(&env));
 
         // Transfer protocol fees to configured recipients.
         Self::transfer_fee(&env, &token_address, stream_id, recipients);
@@ -1542,11 +1567,8 @@ impl StreamContract {
             return Err(StreamError::StreamInactive);
         }
 
-        let mut milestones: soroban_sdk::Vec<ConditionalMilestone> = env
-            .storage()
-            .instance()
-            .get(&DataKey::ConditionalMilestones(stream_id))
-            .ok_or(StreamError::StreamNotFound)?;
+        let mut milestones: soroban_sdk::Vec<ConditionalMilestone> =
+            load_conditional_milestones(&env, stream_id).ok_or(StreamError::StreamNotFound)?;
 
         let index = (0..milestones.len())
             .find(|&i| milestones.get(i).expect("index in range").milestone_id == milestone_id)
@@ -1581,11 +1603,7 @@ impl StreamContract {
                 }
             }
             UnlockCondition::OracleAttestation(oracle_signer, attestation_id) => {
-                let mut attested: Vec<BytesN<32>> = env
-                    .storage()
-                    .instance()
-                    .get(&DataKey::AttestedIds(stream_id))
-                    .unwrap_or_else(|| Vec::new(&env));
+                let mut attested: Vec<BytesN<32>> = load_attested_ids(&env, stream_id);
                 if attested.contains(attestation_id) {
                     return Err(StreamError::InvalidAttestation);
                 }
@@ -1594,18 +1612,14 @@ impl StreamContract {
                 // would let anyone unlock milestones by naming a signer.
                 oracle_signer.require_auth();
                 attested.push_back(attestation_id.clone());
-                env.storage()
-                    .instance()
-                    .set(&DataKey::AttestedIds(stream_id), &attested);
+                save_attested_ids(&env, stream_id, &attested);
             }
         }
 
         milestone.is_unlocked = true;
         let unlocked_amount = milestone.amount;
         milestones.set(index, milestone);
-        env.storage()
-            .instance()
-            .set(&DataKey::ConditionalMilestones(stream_id), &milestones);
+        save_conditional_milestones(&env, stream_id, &milestones);
 
         // Promote the tranche into the normal step-unlock flow: rewrite its
         // gate time from "never" to "now" so `calculate_claimable` counts it.
@@ -1649,13 +1663,19 @@ impl StreamContract {
     /// either be stranded as unclaimable residue or silently deferred to the
     /// final milestone. Both would misstate when the recipient gets their money.
     ///
+    /// Also rejected for allowance-based streams (`is_allowance_based`) with
+    /// `TopUpUnsupported`: those pay the recipient via `transfer_from` on the
+    /// sender's allowance and never draw on contract escrow, so topped-up
+    /// tokens would be stranded in the contract.
+    ///
     /// # Errors
     /// - `ProtocolPaused`    — the circuit breaker is engaged.
     /// - `InvalidAmount`     — `amount` ≤ 0.
     /// - `StreamNotFound`    — no stream exists with `stream_id`.
     /// - `Unauthorized`      — caller is not the stream's sender.
     /// - `StreamInactive`    — stream has been cancelled or fully withdrawn.
-    /// - `TopUpUnsupported`  — the stream uses a step-tranche schedule.
+    /// - `TopUpUnsupported`  — the stream uses a step-tranche schedule or is
+    ///   allowance-based (paid from the sender's allowance, not escrow).
     pub fn top_up_stream(
         env: Env,
         sender: Address,
@@ -1675,7 +1695,11 @@ impl StreamContract {
         Self::validate_stream_ownership(&stream, &sender)?;
         Self::validate_stream_active(&stream)?;
 
-        if matches!(stream.schedule, VestingSchedule::StepTranches(_)) {
+        // Allowance-based streams pay out via `transfer_from(stream.sender)`
+        // and never draw on contract escrow, so a top-up would strand the
+        // transferred tokens in the contract (#1970).
+        if stream.is_allowance_based || matches!(stream.schedule, VestingSchedule::StepTranches(_))
+        {
             return Err(StreamError::TopUpUnsupported);
         }
 
@@ -1752,12 +1776,18 @@ impl StreamContract {
     /// tokens have nowhere to go without either stranding them as unclaimable
     /// residue or silently deferring them to the final milestone.
     ///
+    /// Also rejected for allowance-based streams (`is_allowance_based`) with
+    /// `TopUpUnsupported`: withdrawals pull from the sender's allowance via
+    /// `transfer_from`, never from contract escrow, so a top-up would strand
+    /// the funder's tokens in the contract.
+    ///
     /// # Errors
     /// - `ProtocolPaused`     — the circuit breaker is engaged.
     /// - `InvalidAmount`      — `amount` ≤ 0.
     /// - `StreamNotFound`     — no stream exists with `stream_id`.
     /// - `StreamInactive`     — stream has been cancelled or fully withdrawn.
-    /// - `TopUpUnsupported`   — the stream uses a step-tranche schedule.
+    /// - `TopUpUnsupported`   — the stream uses a step-tranche schedule or is
+    ///   allowance-based (paid from the sender's allowance, not escrow).
     /// - `ArithmeticOverflow` — `deposited_amount + net_amount` overflows `i128`.
     pub fn top_up_from(
         env: Env,
@@ -1778,7 +1808,11 @@ impl StreamContract {
         // check. Any authenticated funder may extend an active stream.
         Self::validate_stream_active(&stream)?;
 
-        if matches!(stream.schedule, VestingSchedule::StepTranches(_)) {
+        // Allowance-based streams pay out via `transfer_from(stream.sender)`
+        // and never draw on contract escrow, so a top-up would strand the
+        // transferred tokens in the contract (#1970).
+        if stream.is_allowance_based || matches!(stream.schedule, VestingSchedule::StepTranches(_))
+        {
             return Err(StreamError::TopUpUnsupported);
         }
 
@@ -2176,6 +2210,9 @@ impl StreamContract {
     /// - `StreamNotFound`  — no stream exists with `stream_id`.
     /// - `Unauthorized`    — caller is not the stream's sender.
     /// - `StreamInactive`  — stream is already inactive.
+    /// - `ArbiterLocked`   — the stream has an arbiter. An arbitrated stream
+    ///   cannot be cancelled unilaterally: the sender must `request_dispute`
+    ///   and the arbiter ends it through `resolve_dispute(.., true)` (#1974).
     pub fn cancel_stream(env: Env, sender: Address, stream_id: u64) -> Result<(), StreamError> {
         sender.require_auth();
 
@@ -2184,6 +2221,12 @@ impl StreamContract {
         // Validate ownership and active status
         Self::validate_stream_ownership(&stream, &sender)?;
         Self::validate_stream_active(&stream)?;
+
+        // An arbiter (and so any open dispute) means only the arbiter may end
+        // the stream; a unilateral cancel would bypass the dispute flow.
+        if stream.arbiter.is_some() {
+            return Err(StreamError::ArbiterLocked);
+        }
 
         let now = env.ledger().timestamp();
         let accrued_amount = Self::calculate_claimable(&stream, now);
@@ -2303,9 +2346,23 @@ impl StreamContract {
         // pooled escrow.
         Self::record_withdrawal(&env, &mut stream, stream_id, claimable, now)?;
 
+        let token_client = token::Client::new(&env, &principal_token);
+
+        // An allowance stream escrows nothing, so the router's input must come
+        // from the sender's approval, not from other streams' pooled escrow
+        // (#1968). Pull exactly `claimable` into the contract first; the router
+        // then consumes it, leaving the contract's balance unchanged.
+        if stream.is_allowance_based {
+            token_client.transfer_from(
+                &env.current_contract_address(),
+                &stream.sender,
+                &env.current_contract_address(),
+                &claimable,
+            );
+        }
+
         // Grant the router a one-shot allowance for exactly this stream's
         // claimable amount, then revoke it once the swap has settled.
-        let token_client = token::Client::new(&env, &principal_token);
         let allowance_expiry = env.ledger().sequence() + SWAP_ALLOWANCE_LEDGERS;
         token_client.approve(
             &env.current_contract_address(),
@@ -2347,6 +2404,27 @@ impl StreamContract {
             &allowance_expiry,
         );
 
+        emit_tokens_withdrawn(
+            &env,
+            TokensWithdrawnEvent {
+                stream_id,
+                recipient: recipient.clone(),
+                amount: claimable,
+                timestamp: stream.last_update_time,
+            },
+        );
+
+        if stream.is_completed() {
+            emit_stream_completed(
+                &env,
+                StreamCompletedEvent {
+                    stream_id,
+                    recipient: recipient.clone(),
+                    total_withdrawn: stream.withdrawn_amount,
+                },
+            );
+        }
+
         // Emit cross-asset withdrawal event
         emit_cross_asset_withdrawal_executed(
             &env,
@@ -2377,8 +2455,8 @@ impl StreamContract {
     /// `Cancelled`), inactive, and hold zero remaining balance.
     ///
     /// On success the `DataKey::Stream(stream_id)` entry is removed together
-    /// with the stream's conditional bookkeeping (`ConditionalMilestones`,
-    /// `AttestedIds`) and the position metadata of both roles, and a
+    /// with every per-stream auxiliary entry (`ConditionalMilestones`,
+    /// `AttestedIds`, and both `StreamPosition` roles), and a
     /// `stream_closed` event is emitted for the backend indexer to mark the
     /// stream as archived.
     ///
@@ -2427,8 +2505,7 @@ impl StreamContract {
         // conditional bookkeeping lives in instance storage and position
         // metadata in persistent storage, and neither expires on its own.
         remove_stream(&env, stream_id);
-        remove_conditional_metadata(&env, stream_id);
-        remove_position_metadata(&env, stream_id);
+        remove_stream_aux(&env, stream_id);
 
         let timestamp = env.ledger().timestamp();
         emit_stream_closed(
@@ -2905,7 +2982,47 @@ impl StreamContract {
         let now = env.ledger().timestamp();
         let old_rate = stream.rate_per_second;
 
-        // Update the rate
+        // Settle what has already vested at the old rate before the accrual
+        // anchor moves (#1862).
+        //
+        // `last_update_time` is the anchor `calculate_claimable` measures from
+        // (the same rationale `top_up_stream` documents). Advancing it without
+        // settling folds everything the recipient had already earned back into
+        // the unstreamed remainder, so they have to wait for the *new* rate to
+        // re-accrue tokens that were already theirs — a sender can call this
+        // with rate 1 to defer vested wages arbitrarily.
+        //
+        // Settling is a real withdrawal, not a bookkeeping credit: the claimable
+        // figure is `elapsed * rate` clamped to `deposited - withdrawn`, so
+        // crediting `withdrawn_amount` without paying out would delete the
+        // tokens instead of preserving them. The payment is committed to storage
+        // before the transfer (CEI), and it reuses the same event the backend
+        // indexer books ordinary withdrawals from, so the off-chain
+        // `withdrawn_amount` cannot drift.
+        let settled_amount = Self::calculate_claimable(&stream, now);
+        if settled_amount > 0 {
+            let recipient = stream.recipient.clone();
+            Self::apply_withdrawal(
+                &env,
+                &mut stream,
+                stream_id,
+                &recipient,
+                settled_amount,
+                now,
+            )?;
+            emit_tokens_withdrawn(
+                &env,
+                TokensWithdrawnEvent {
+                    stream_id,
+                    recipient,
+                    amount: settled_amount,
+                    timestamp: now,
+                },
+            );
+        }
+
+        // Update the rate. The anchor still moves to `now`, but only after the
+        // interval it measured has been paid out, so nothing accrued is lost.
         stream.rate_per_second = new_rate_per_second;
         stream.last_update_time = now;
 
@@ -3008,6 +3125,8 @@ impl StreamContract {
     /// - `InvalidDuration`     — `duration` is 0.
     /// - `InvalidTokenAddress` — `token_address` is not a token contract.
     /// - `AllowanceLocked`     — insufficient allowance on the token.
+    /// - `InvalidRate`         — the allowance is smaller than `duration`, so
+    ///   the per-second rate would round down to zero and never accrue.
     pub fn create_allowance_stream(
         env: Env,
         sender: Address,
@@ -3041,6 +3160,9 @@ impl StreamContract {
         // stream could never pay out, and the `duration` it validated was
         // never used.
         let rate_per_second = allowance / (duration as i128);
+        if rate_per_second == 0 {
+            return Err(StreamError::InvalidRate);
+        }
 
         save_stream(
             &env,
@@ -3198,12 +3320,26 @@ impl StreamContract {
             let token_client = token::Client::new(&env, &stream.token_address);
             let contract_address = env.current_contract_address();
 
-            if accrued_amount > 0 {
-                token_client.transfer(&contract_address, &recipient, &accrued_amount);
-            }
+            if stream.is_allowance_based {
+                // Nothing was escrowed (#1966): pay what has vested through the
+                // sender's approval and refund nothing — the remainder never
+                // left the sender's balance.
+                if accrued_amount > 0 {
+                    token_client.transfer_from(
+                        &contract_address,
+                        &sender,
+                        &recipient,
+                        &accrued_amount,
+                    );
+                }
+            } else {
+                if accrued_amount > 0 {
+                    token_client.transfer(&contract_address, &recipient, &accrued_amount);
+                }
 
-            if refunded_amount > 0 {
-                token_client.transfer(&contract_address, &sender, &refunded_amount);
+                if refunded_amount > 0 {
+                    token_client.transfer(&contract_address, &sender, &refunded_amount);
+                }
             }
 
             env.events().publish(
@@ -3275,6 +3411,14 @@ impl StreamContract {
                     let remainder = total_fee.saturating_sub(distributed);
                     if remainder > 0 {
                         recipients.set(0, (first_recipient, first_amount + remainder));
+                    }
+                } else if total_fee > 0 {
+                    // Every share truncated to zero (e.g. `total_fee == 1` split
+                    // across several recipients), so `recipients` is empty and the
+                    // remainder block above never runs. Award the whole fee to the
+                    // first configured split recipient so nothing is stranded (#1971).
+                    if let Some(first_split) = fee_cfg.splits.get(0) {
+                        recipients.push_back((first_split.recipient.clone(), total_fee));
                     }
                 }
 

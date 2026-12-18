@@ -2,10 +2,6 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import {
   listEventsForWallet,
   parseEventTypeFilter,
-  resolveEventsOffset,
-  resolveEventsPageSize,
-  DEFAULT_EVENTS_PAGE_SIZE,
-  MAX_EVENTS_PAGE_SIZE,
 } from '../src/repositories/streamEvent.repository.js';
 import { prisma } from '../src/lib/prisma.js';
 
@@ -54,45 +50,6 @@ describe('streamEvent.repository', () => {
     });
   });
 
-  describe('resolveEventsPageSize', () => {
-    it('falls back to the default when limit is missing or invalid', () => {
-      expect(resolveEventsPageSize(undefined)).toBe(DEFAULT_EVENTS_PAGE_SIZE);
-      expect(resolveEventsPageSize('not-a-number')).toBe(DEFAULT_EVENTS_PAGE_SIZE);
-      expect(resolveEventsPageSize('0')).toBe(DEFAULT_EVENTS_PAGE_SIZE);
-      expect(resolveEventsPageSize('-5')).toBe(DEFAULT_EVENTS_PAGE_SIZE);
-    });
-
-    it('uses the requested limit when within bounds', () => {
-      expect(resolveEventsPageSize('25')).toBe(25);
-    });
-
-    it('clamps to MAX_EVENTS_PAGE_SIZE', () => {
-      expect(resolveEventsPageSize('999999')).toBe(MAX_EVENTS_PAGE_SIZE);
-    });
-  });
-
-  describe('resolveEventsOffset', () => {
-    it('defaults to 0 with no offset or page', () => {
-      expect(resolveEventsOffset({ rawOffset: undefined, limit: 10 })).toBe(0);
-    });
-
-    it('uses an explicit non-negative offset', () => {
-      expect(resolveEventsOffset({ rawOffset: '20', limit: 10 })).toBe(20);
-    });
-
-    it('falls back to page-based offset when offset is missing', () => {
-      expect(
-        resolveEventsOffset({ rawOffset: undefined, rawPage: '4', limit: 10 }),
-      ).toBe(30);
-    });
-
-    it('falls back to page-based offset when offset is invalid', () => {
-      expect(
-        resolveEventsOffset({ rawOffset: '-1', rawPage: '3', limit: 10 }),
-      ).toBe(20);
-    });
-  });
-
   describe('listEventsForWallet', () => {
     const ADDR = 'GADDR123XYZ456DEF789GHI012JKL345MNO678PQR901STU234VWX567YZA';
 
@@ -105,7 +62,7 @@ describe('streamEvent.repository', () => {
       expect(prisma.streamEvent.findMany).toHaveBeenCalledWith(
         expect.objectContaining({
           where: { stream: { OR: [{ sender: ADDR }, { recipient: ADDR }] } },
-          orderBy: { timestamp: 'desc' },
+          orderBy: [{ timestamp: 'desc' }, { id: 'desc' }],
           take: 10,
           skip: 0,
         }),

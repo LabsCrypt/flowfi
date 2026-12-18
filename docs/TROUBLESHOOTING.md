@@ -2,7 +2,7 @@
 
 Common setup hurdles for new contributors and users. If your problem isn't
 covered here, open a
-[GitHub Discussion](https://github.com/LabsCrypt/flowfi/discussions) with the
+[GitHub Issue](https://github.com/LabsCrypt/flowfi/issues) with the
 exact error text, your network (Testnet / Futurenet / Mainnet), and the steps
 you took.
 
@@ -208,8 +208,8 @@ new FlowFiClient({
 ## Still stuck?
 
 1. Re-check prerequisites in the [Development Guide](DEVELOPMENT.md).
-2. Search existing [GitHub Discussions](https://github.com/LabsCrypt/flowfi/discussions).
-3. Open a new discussion including:
+2. Search existing [GitHub Issues](https://github.com/LabsCrypt/flowfi/issues).
+3. Open a new issue including:
    - the exact error message,
    - your network,
    - the steps to reproduce,

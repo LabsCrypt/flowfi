@@ -1,4 +1,6 @@
+import crypto from 'crypto';
 import { prisma } from '../lib/prisma.js';
+import logger from '../logger.js';
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 import webpush from 'web-push';
 
@@ -61,7 +63,12 @@ export class NotificationService {
   }
 
   async generateLinkCode(address: string) {
-    const code = Math.random().toString(36).slice(2, 8).toUpperCase();
+    // A verification code is a bearer secret: whoever guesses it can attach a
+    // chat to the wallet. Math.random() is a non-cryptographic PRNG whose
+    // stream is reproducible from a handful of outputs, and 6 base-36
+    // characters is ~31 bits (#1855). 5 CSPRNG bytes give 10 hex characters
+    // that cannot be predicted from earlier codes.
+    const code = crypto.randomBytes(5).toString('hex').toUpperCase();
     const expiresAt = new Date(Date.now() + 15 * 60 * 1000);
     return prisma.linkCode.create({ data: { code, address, expiresAt } });
   }
@@ -131,30 +138,50 @@ export class NotificationService {
   private async sendTelegram(chatId: string, event: StreamEvent) {
     const token = process.env.TELEGRAM_BOT_TOKEN;
     if (!token) return;
-    await fetch(`${TELEGRAM_API}/bot${token}/sendMessage`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        chat_id: chatId,
-        text: `*${event.title}*\n${event.body}`,
-        parse_mode: 'Markdown',
-      }),
-    }).catch(() => undefined);
+    try {
+      const response = await fetch(`${TELEGRAM_API}/bot${token}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chat_id: chatId,
+          text: `*${event.title}*\n${event.body}`,
+          parse_mode: 'Markdown',
+        }),
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!response.ok) {
+        logger.warn('[Notification] Telegram delivery failed', {
+          status: response.status,
+        });
+      }
+    } catch (error) {
+      logger.warn('[Notification] Telegram delivery failed', { error });
+    }
   }
 
   private async sendDiscord(webhookUrl: string, event: StreamEvent) {
-    await fetch(webhookUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        embeds: [{
-          title: event.title,
-          description: event.body,
-          color: event.type === 'RUNWAY_WARNING' ? 0xf59e0b : 0x6366f1,
-          timestamp: new Date().toISOString(),
-        }],
-      }),
-    }).catch(() => undefined);
+    try {
+      const response = await fetch(webhookUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          embeds: [{
+            title: event.title,
+            description: event.body,
+            color: event.type === 'RUNWAY_WARNING' ? 0xf59e0b : 0x6366f1,
+            timestamp: new Date().toISOString(),
+          }],
+        }),
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!response.ok) {
+        logger.warn('[Notification] Discord delivery failed', {
+          status: response.status,
+        });
+      }
+    } catch (error) {
+      logger.warn('[Notification] Discord delivery failed', { error });
+    }
   }
 }
 

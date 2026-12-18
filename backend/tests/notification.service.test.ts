@@ -23,8 +23,18 @@ const { prismaMock, webpushMock } = vi.hoisted(() => ({
   },
 }));
 
+const loggerMock = vi.hoisted(() => ({
+  info: vi.fn(),
+  warn: vi.fn(),
+  error: vi.fn(),
+}));
+
 vi.mock('../src/lib/prisma.js', () => ({
   prisma: prismaMock,
+}));
+
+vi.mock('../src/logger.js', () => ({
+  default: loggerMock,
 }));
 
 vi.mock('web-push', () => ({
@@ -75,6 +85,34 @@ describe('NotificationService', () => {
   });
 
   describe('dispatch - failure isolation', () => {
+    it('times out webhook requests and logs non-OK responses', async () => {
+      prismaMock.pushSubscription.findMany.mockResolvedValue([]);
+      prismaMock.notificationChannel.findUnique.mockResolvedValue({
+        address: 'GUSER123',
+        telegramChatId: '12345678',
+        discordWebhook: 'https://discord.com/api/webhooks/123/abc',
+      });
+      fetchMock.mockResolvedValue(new Response(null, { status: 503 }));
+
+      const service = new NotificationService();
+      await service.dispatch(sampleEvent);
+
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      for (const [, options] of fetchMock.mock.calls) {
+        expect(options).toEqual(expect.objectContaining({
+          signal: expect.any(AbortSignal),
+        }));
+      }
+      expect(loggerMock.warn).toHaveBeenCalledWith(
+        '[Notification] Telegram delivery failed',
+        { status: 503 },
+      );
+      expect(loggerMock.warn).toHaveBeenCalledWith(
+        '[Notification] Discord delivery failed',
+        { status: 503 },
+      );
+    });
+
     it('attempts Telegram and Discord even when WebPush delivery fails', async () => {
       prismaMock.pushSubscription.findMany.mockResolvedValue([samplePushSub]);
       prismaMock.notificationChannel.findUnique.mockResolvedValue({
@@ -338,6 +376,19 @@ describe('NotificationService', () => {
       expect(result).toHaveProperty('code');
       expect(result.address).toBe('GUSER123');
       expect(prismaMock.linkCode.create).toHaveBeenCalledTimes(1);
+
+      // #1855: the code must come from a CSPRNG, not Math.random(). Ten
+      // uppercase hex characters: enough entropy that it cannot be predicted
+      // from previously issued codes, and cheap to type.
+      expect(result.code).toMatch(/^[0-9A-F]{10}$/);
+
+      // Two codes for the same wallet must differ.
+      prismaMock.linkCode.create.mockImplementation(async ({ data }) => ({
+        id: 'lc-2',
+        ...data,
+      }));
+      const second = await service.generateLinkCode('GUSER123');
+      expect(second.code).not.toBe(result.code);
     });
 
     it('links telegram when code is valid', async () => {

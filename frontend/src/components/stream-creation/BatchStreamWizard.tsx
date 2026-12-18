@@ -19,6 +19,7 @@ import {
   toSorobanErrorMessage,
   getTokenAddress,
 } from "@/lib/soroban";
+import { getDefaultTokenDecimals } from "@/utils/amount";
 import toast from "react-hot-toast";
 import { transactionSuccessToast } from "@/lib/transaction-feedback";
 import { useRouter } from "next/navigation";
@@ -153,7 +154,7 @@ export function BatchStreamWizard({
     try {
       for (const entry of validEntries) {
         try {
-          const amountBigInt = toBaseUnits(entry.amount);
+          const amountBigInt = toBaseUnits(entry.amount, getDefaultTokenDecimals(token));
           const durationBigInt = BigInt(parseInt(entry.durationSeconds, 10));
 
           const result = await createStream(session, {
@@ -240,6 +241,9 @@ export function BatchStreamWizard({
 
             {/* Dropzone */}
             <div
+              role="button"
+              tabIndex={0}
+              aria-label="Upload CSV file"
               onDragOver={(e) => {
                 e.preventDefault();
                 setIsDragging(true);
@@ -247,6 +251,12 @@ export function BatchStreamWizard({
               onDragLeave={() => setIsDragging(false)}
               onDrop={handleFileDrop}
               onClick={() => fileInputRef.current?.click()}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  fileInputRef.current?.click();
+                }
+              }}
               className={`border-2 border-dashed rounded-2xl p-12 text-center cursor-pointer transition-all ${
                 isDragging
                   ? "border-accent bg-accent/10"

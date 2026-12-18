@@ -6866,6 +6866,89 @@ fn test_coverage_modify_rate_recomputes_end_time_and_emits() {
 }
 
 #[test]
+fn test_coverage_modify_rate_settles_accrued_amount_before_anchor_moves() {
+    // #1862: everything vested when the rate changes is paid out at the old
+    // rate. Before this, the anchor moved without settling and the recipient
+    // had to re-accrue tokens they had already earned.
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token, _) = create_token(&env);
+    let client = create_contract(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    mint(&env, &token, &sender, 1_000);
+
+    // 1_000 over 1_000s → 1 token per second.
+    let id = client.create_stream(&sender, &recipient, &token, &1_000, &1_000);
+    advance(&env, 100);
+
+    let new_end = client.modify_rate(&sender, &id, &2);
+    let now = env.ledger().timestamp();
+    let stream = client.get_stream(&id).unwrap();
+
+    // The 100 tokens accrued at the old rate were paid, not discarded.
+    assert_eq!(stream.withdrawn_amount, 100);
+    assert_eq!(token::Client::new(&env, &token).balance(&recipient), 100);
+
+    // The new rate applies only to the 900 that had not vested yet.
+    assert_eq!(stream.rate_per_second, 2);
+    assert_eq!(stream.last_update_time, now);
+    assert_eq!(new_end, now + 450);
+
+    // Continuity: 50s at the new rate adds 100 more, on top of what was paid.
+    advance(&env, 50);
+    assert_eq!(client.withdraw(&recipient, &id), 100);
+    assert_eq!(token::Client::new(&env, &token).balance(&recipient), 200);
+}
+
+#[test]
+fn test_coverage_modify_rate_takes_nothing_when_nothing_has_vested() {
+    // The common case — a rate change moments after creation — must stay a
+    // pure bookkeeping change: no transfer, no withdrawal booked.
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token, _) = create_token(&env);
+    let client = create_contract(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    mint(&env, &token, &sender, 1_000);
+
+    let id = client.create_stream(&sender, &recipient, &token, &1_000, &1_000);
+    client.modify_rate(&sender, &id, &2);
+
+    let stream = client.get_stream(&id).unwrap();
+    assert_eq!(stream.withdrawn_amount, 0);
+    assert_eq!(token::Client::new(&env, &token).balance(&recipient), 0);
+    assert_eq!(
+        token::Client::new(&env, &token).balance(&client.address),
+        1_000
+    );
+}
+
+#[test]
+fn test_coverage_modify_rate_settles_up_to_the_pause_point_only() {
+    // A paused stream accrues nothing after the pause, so a rate change while
+    // paused settles exactly the interval that ran before it.
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token, _) = create_token(&env);
+    let client = create_contract(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    mint(&env, &token, &sender, 1_000);
+
+    let id = client.create_stream(&sender, &recipient, &token, &1_000, &1_000);
+    advance(&env, 100);
+    client.pause_stream(&sender, &id);
+    advance(&env, 500);
+
+    client.modify_rate(&sender, &id, &4);
+
+    let stream = client.get_stream(&id).unwrap();
+    assert_eq!(stream.withdrawn_amount, 100);
+    assert_eq!(token::Client::new(&env, &token).balance(&recipient), 100);
+}
+#[test]
 fn test_coverage_modify_rate_rejects_non_linear_schedule() {
     let env = Env::default();
     env.mock_all_auths();
@@ -7583,6 +7666,43 @@ fn test_all_read_only_position_queries_extend_ttl() {
     let ttl_after_completed =
         env.as_contract(&contract, || env.storage().persistent().get_ttl(&key));
     assert!(ttl_after_completed >= storage::PERSISTENT_BUMP_AMOUNT - 10);
+}
+
+/// `extend_stream_ttl` is only a `load_stream`; it renews the record because
+/// `try_load_stream` bumps on read, as storage.rs documents (#1975).
+#[test]
+fn test_extend_stream_ttl_renews_record_via_read_path() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token, _) = create_token(&env);
+    let client = create_contract(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    mint(&env, &token, &sender, 1_000);
+
+    let id = client.create_stream(&sender, &recipient, &token, &1_000, &1_000);
+    let contract = client.address.clone();
+    let key = DataKey::Stream(id);
+
+    env.ledger().with_mut(|l| l.sequence_number += 400_000);
+    env.as_contract(&contract, || {
+        env.storage().instance().extend_ttl(
+            storage::INSTANCE_LIFETIME_THRESHOLD,
+            storage::INSTANCE_BUMP_AMOUNT,
+        );
+    });
+    let before = env.as_contract(&contract, || env.storage().persistent().get_ttl(&key));
+    assert!(before < storage::PERSISTENT_LIFETIME_THRESHOLD);
+
+    client.extend_stream_ttl(&id);
+
+    let after = env.as_contract(&contract, || env.storage().persistent().get_ttl(&key));
+    assert!(after >= storage::PERSISTENT_BUMP_AMOUNT - 10);
+
+    assert_eq!(
+        client.try_extend_stream_ttl(&999),
+        Err(Ok(StreamError::StreamNotFound))
+    );
 }
 
 #[test]
@@ -8320,10 +8440,350 @@ fn test_coverage_set_stream_arbiter_is_locked_once_a_dispute_is_open() {
     );
 }
 
-// ─── close_stream prunes per-stream side tables (#1863) ────────────────────
+// ─── cancel_stream respects the arbiter (#1974) ────────────────────────────
 
 #[test]
-fn test_close_stream_prunes_conditional_entry_and_positions() {
+fn test_cancel_stream_rejects_arbitrated_stream() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token, _) = create_token(&env);
+    let client = create_contract(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    mint(&env, &token, &sender, 1_000);
+
+    let id = client.create_stream(&sender, &recipient, &token, &1_000, &1_000);
+    client.set_stream_arbiter(&sender, &id, &Some(Address::generate(&env)));
+    advance(&env, 100);
+
+    assert_eq!(
+        client.try_cancel_stream(&sender, &id),
+        Err(Ok(StreamError::ArbiterLocked))
+    );
+    let stream = client.get_stream(&id).unwrap();
+    assert!(stream.is_active);
+    assert_eq!(stream.status, StreamStatus::Active);
+    assert_eq!(
+        token::Client::new(&env, &token).balance(&client.address),
+        1_000
+    );
+}
+
+#[test]
+fn test_cancel_stream_rejected_during_open_dispute_then_arbiter_cancels() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token, _) = create_token(&env);
+    let client = create_contract(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let arbiter = Address::generate(&env);
+    mint(&env, &token, &sender, 1_000);
+
+    let id = client.create_stream(&sender, &recipient, &token, &1_000, &1_000);
+    client.set_stream_arbiter(&sender, &id, &Some(arbiter.clone()));
+    advance(&env, 400);
+    client.request_dispute(&sender, &id);
+
+    // The sender cannot pre-empt the arbiter's ruling.
+    assert_eq!(
+        client.try_cancel_stream(&sender, &id),
+        Err(Ok(StreamError::ArbiterLocked))
+    );
+
+    // The only way out is the arbiter approving the cancellation.
+    client.resolve_dispute(&arbiter, &id, &true);
+    let balances = token::Client::new(&env, &token);
+    assert_eq!(balances.balance(&recipient), 400);
+    assert_eq!(balances.balance(&sender), 600);
+    assert_eq!(
+        client.get_stream(&id).unwrap().status,
+        StreamStatus::Cancelled
+    );
+}
+
+#[test]
+fn test_cancel_stream_rejected_after_arbiter_rejects_dispute() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token, _) = create_token(&env);
+    let client = create_contract(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let arbiter = Address::generate(&env);
+    mint(&env, &token, &sender, 1_000);
+
+    let id = client.create_stream(&sender, &recipient, &token, &1_000, &1_000);
+    client.set_stream_arbiter(&sender, &id, &Some(arbiter.clone()));
+    client.request_dispute(&sender, &id);
+    client.resolve_dispute(&arbiter, &id, &false);
+
+    // A rejected dispute does not unlock unilateral cancellation.
+    assert_eq!(
+        client.try_cancel_stream(&sender, &id),
+        Err(Ok(StreamError::ArbiterLocked))
+    );
+    assert!(client.get_stream(&id).unwrap().is_active);
+}
+
+// ─── Allowance streams never touch pooled escrow (#1966–#1969) ─────────────
+
+/// Sets up an escrowed stream alongside an allowance stream on the same token,
+/// so tests can assert the pooled escrow is left untouched.
+fn allowance_stream_beside_escrow(
+    env: &Env,
+) -> (
+    Address,
+    StreamContractClient<'_>,
+    Address,
+    Address,
+    u64,
+    u64,
+) {
+    let (token, _) = create_token(env);
+    let client = create_contract(env);
+    let sender = Address::generate(env);
+    let recipient = Address::generate(env);
+    let other_sender = Address::generate(env);
+    let other_recipient = Address::generate(env);
+
+    mint(env, &token, &other_sender, 1_000);
+    let escrowed = client.create_stream(&other_sender, &other_recipient, &token, &1_000, &100);
+
+    mint(env, &token, &sender, 1_000);
+    token::Client::new(env, &token).approve(
+        &sender,
+        &client.address,
+        &1_000,
+        &(env.ledger().sequence() + 10_000),
+    );
+    // 1_000 approved over 100s → 10 tokens per second.
+    let allowance = client.create_allowance_stream(&sender, &recipient, &token, &100);
+
+    (token, client, sender, recipient, allowance, escrowed)
+}
+
+#[test]
+fn test_resolve_dispute_on_allowance_stream_pulls_from_sender_not_escrow() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token, client, sender, recipient, id, escrowed) = allowance_stream_beside_escrow(&env);
+    let token_client = token::Client::new(&env, &token);
+    let arbiter = Address::generate(&env);
+
+    client.set_stream_arbiter(&sender, &id, &Some(arbiter.clone()));
+    advance(&env, 10);
+    client.request_dispute(&sender, &id);
+    client.resolve_dispute(&arbiter, &id, &true);
+
+    // The vested 100 came out of the sender's balance via the approval.
+    assert_eq!(token_client.balance(&recipient), 100);
+    assert_eq!(token_client.balance(&sender), 900);
+    assert_eq!(token_client.allowance(&sender, &client.address), 900);
+
+    // No refund was paid out of the pooled escrow.
+    assert_eq!(token_client.balance(&client.address), 1_000);
+    assert_eq!(client.get_claimable_amount(&escrowed), Some(100));
+    assert_eq!(
+        client.get_stream(&id).unwrap().status,
+        StreamStatus::Cancelled
+    );
+}
+
+#[test]
+fn test_transfer_recipient_on_allowance_stream_settles_from_sender() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token, client, sender, recipient, id, _) = allowance_stream_beside_escrow(&env);
+    let token_client = token::Client::new(&env, &token);
+    let new_recipient = Address::generate(&env);
+
+    advance(&env, 10);
+    client.transfer_recipient(&recipient, &id, &new_recipient);
+
+    assert_eq!(token_client.balance(&recipient), 100);
+    assert_eq!(token_client.balance(&sender), 900);
+    assert_eq!(token_client.balance(&client.address), 1_000);
+    assert_eq!(client.get_stream(&id).unwrap().recipient, new_recipient);
+}
+
+#[test]
+fn test_withdraw_and_swap_on_allowance_stream_pulls_from_sender_and_emits_events() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token, client, sender, recipient, id, escrowed) = allowance_stream_beside_escrow(&env);
+    let token_client = token::Client::new(&env, &token);
+    let (target, _) = create_token(&env);
+    let router = register_swap_router(&env);
+    mint(&env, &target, &router, 10_000);
+    TestDexRouterClient::new(&env, &router).set_rate(&client.address, &2, &1);
+
+    // Drain the whole allowance stream so it completes.
+    advance(&env, 100);
+    let deadline = env.ledger().timestamp() + 1_000;
+    let output = client.withdraw_and_swap(&recipient, &id, &target, &1_500, &router, &deadline);
+    let events = env.events().all();
+
+    assert_eq!(output, 2_000);
+    assert_eq!(token::Client::new(&env, &target).balance(&recipient), 2_000);
+    // Principal came from the sender; the pooled escrow is intact.
+    assert_eq!(token_client.balance(&sender), 0);
+    assert_eq!(token_client.balance(&client.address), 1_000);
+    assert_eq!(client.get_claimable_amount(&escrowed), Some(1_000));
+    assert!(client.is_stream_completed(&id));
+
+    let has_topic = |name: &str| {
+        events.iter().any(|e| {
+            Symbol::try_from_val(&env, &e.1.get(0).unwrap())
+                .map(|s| s == Symbol::new(&env, name))
+                .unwrap_or(false)
+        })
+    };
+    assert!(has_topic("tokens_withdrawn"));
+    assert!(has_topic("stream_completed"));
+}
+
+#[test]
+fn test_withdraw_and_swap_emits_withdrawn_but_not_completed_on_partial_claim() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token, _) = create_token(&env);
+    let (target, _) = create_token(&env);
+    let client = create_contract(&env);
+    let router = register_swap_router(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    mint(&env, &token, &sender, 1_000);
+
+    let id = client.create_stream(&sender, &recipient, &token, &1_000, &100);
+    advance(&env, 50);
+    mint(&env, &target, &router, 10_000);
+    TestDexRouterClient::new(&env, &router).set_rate(&client.address, &1, &1);
+
+    let deadline = env.ledger().timestamp() + 1_000;
+    client.withdraw_and_swap(&recipient, &id, &target, &1, &router, &deadline);
+    let events = env.events().all();
+
+    let has_topic = |name: &str| {
+        events.iter().any(|e| {
+            Symbol::try_from_val(&env, &e.1.get(0).unwrap())
+                .map(|s| s == Symbol::new(&env, name))
+                .unwrap_or(false)
+        })
+    };
+    assert!(has_topic("tokens_withdrawn"));
+    assert!(!has_topic("stream_completed"));
+}
+
+#[test]
+fn test_create_allowance_stream_rejects_zero_rate() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token, _) = create_token(&env);
+    let client = create_contract(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+
+    token::Client::new(&env, &token).approve(
+        &sender,
+        &client.address,
+        &99,
+        &(env.ledger().sequence() + 1_000),
+    );
+    // 99 over 100s rounds the rate down to zero.
+    assert_stream_error!(
+        client.try_create_allowance_stream(&sender, &recipient, &token, &100),
+        StreamError::InvalidRate
+    );
+}
+
+// ─── #1970: top-ups rejected on allowance-based streams ────────────────────
+
+fn allowance_stream_fixture(env: &Env) -> (StreamContractClient<'_>, Address, Address, u64) {
+    let (token, _) = create_token(env);
+    let client = create_contract(env);
+    let sender = Address::generate(env);
+    let recipient = Address::generate(env);
+    mint(env, &token, &sender, 10_000);
+    token::Client::new(env, &token).approve(
+        &sender,
+        &client.address,
+        &10_000,
+        &(env.ledger().sequence() + 1_000),
+    );
+    let id = client.create_allowance_stream(&sender, &recipient, &token, &1_000);
+    (client, sender, token, id)
+}
+
+#[test]
+fn test_top_up_stream_rejects_allowance_based_stream() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, sender, token, id) = allowance_stream_fixture(&env);
+
+    let result = client.try_top_up_stream(&sender, &id, &500);
+    assert_eq!(result, Err(Ok(StreamError::TopUpUnsupported)));
+    // Nothing moved into escrow.
+    assert_eq!(token::Client::new(&env, &token).balance(&client.address), 0);
+}
+
+#[test]
+fn test_top_up_from_rejects_allowance_based_stream() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _sender, token, id) = allowance_stream_fixture(&env);
+    let funder = Address::generate(&env);
+    mint(&env, &token, &funder, 500);
+
+    let result = client.try_top_up_from(&funder, &id, &500);
+    assert_eq!(result, Err(Ok(StreamError::TopUpUnsupported)));
+    assert_eq!(token::Client::new(&env, &token).balance(&funder), 500);
+    assert_eq!(token::Client::new(&env, &token).balance(&client.address), 0);
+}
+
+// ─── #1971: fee is never stranded when every split truncates to zero ───────
+
+#[test]
+fn test_fee_awarded_to_first_split_when_all_shares_truncate_to_zero() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token, _) = create_token(&env);
+    let admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    let first = Address::generate(&env);
+    let second = Address::generate(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+
+    let client = create_contract(&env);
+    client.initialize(&admin, &treasury, &0);
+
+    let mut splits = SorobanVec::new(&env);
+    splits.push_back(FeeRecipient {
+        recipient: first.clone(),
+        share_bps: 5_000,
+    });
+    splits.push_back(FeeRecipient {
+        recipient: second.clone(),
+        share_bps: 5_000,
+    });
+    client.configure_protocol_fees(&admin, &100, &splits, &true);
+
+    // 1% of 100 = 1 stroop; each 50% share of 1 truncates to 0.
+    mint(&env, &token, &sender, 100);
+    client.create_stream(&sender, &recipient, &token, &100, &10);
+
+    let token_client = token::Client::new(&env, &token);
+    assert_eq!(token_client.balance(&first), 1);
+    assert_eq!(token_client.balance(&second), 0);
+    // Only the 99-stroop net deposit remains in escrow.
+    assert_eq!(token_client.balance(&client.address), 99);
+}
+
+// ─── #1972: conditional-stream storage is persistent and pruned on close ───
+
+#[test]
+fn test_conditional_stream_aux_storage_is_persistent_and_pruned_on_close() {
     let env = Env::default();
     env.mock_all_auths();
     let (token, _) = create_token(&env);
@@ -8336,52 +8796,136 @@ fn test_close_stream_prunes_conditional_entry_and_positions() {
         &env,
         ConditionalMilestone {
             milestone_id: 1,
-            amount: 600,
-            condition: UnlockCondition::TimeOnly(200),
-            is_unlocked: false,
-        },
-        ConditionalMilestone {
-            milestone_id: 2,
-            amount: 400,
-            condition: UnlockCondition::TimeOnly(500),
+            amount: 1_000,
+            condition: UnlockCondition::TimeOnly(100),
             is_unlocked: false,
         },
     ];
     let id = client.create_conditional_stream(&sender, &recipient, &token, &1_000, &milestones);
-    client.mint_stream_position(&id, &sender, &recipient, &token, &10, &0, &500, &true);
 
-    // Drive the stream to a terminal, fully withdrawn state.
-    advance(&env, 500);
+    env.as_contract(&client.address, || {
+        let instance = env.storage().instance();
+        let persistent = env.storage().persistent();
+        assert!(!instance.has(&types::DataKey::ConditionalMilestones(id)));
+        assert!(!instance.has(&types::DataKey::AttestedIds(id)));
+        assert!(persistent.has(&types::DataKey::ConditionalMilestones(id)));
+        assert!(persistent.has(&types::DataKey::AttestedIds(id)));
+    });
+
+    advance(&env, 100);
     client.verify_and_unlock_milestone(&recipient, &id, &1);
-    client.verify_and_unlock_milestone(&recipient, &id, &2);
     assert_eq!(client.withdraw(&recipient, &id), 1_000);
     assert!(client.is_stream_completed(&id));
 
-    // Everything keyed by the stream is present before the close.
-    env.as_contract(&client.address, || {
-        assert!(env
-            .storage()
-            .instance()
-            .has(&DataKey::ConditionalMilestones(id)));
-        assert!(env.storage().instance().has(&DataKey::AttestedIds(id)));
-        assert!(
-            crate::storage::try_load_position_metadata(&env, id, PositionRole::Sender).is_some()
-        );
-    });
-
     client.close_stream(&sender, &id);
-    assert!(client.get_stream(&id).is_none());
 
-    // ...and all of it is gone afterwards.
     env.as_contract(&client.address, || {
-        assert!(!env
-            .storage()
-            .instance()
-            .has(&DataKey::ConditionalMilestones(id)));
-        assert!(!env.storage().instance().has(&DataKey::AttestedIds(id)));
-        assert!(
-            crate::storage::try_load_position_metadata(&env, id, PositionRole::Sender).is_none(),
-            "position metadata survived close_stream"
-        );
+        let persistent = env.storage().persistent();
+        assert!(!persistent.has(&types::DataKey::Stream(id)));
+        assert!(!persistent.has(&types::DataKey::ConditionalMilestones(id)));
+        assert!(!persistent.has(&types::DataKey::AttestedIds(id)));
     });
+}
+
+#[test]
+fn test_close_stream_prunes_position_metadata() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token, _) = create_token(&env);
+    let client = create_contract(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    mint(&env, &token, &sender, 1_000);
+
+    let id = client.create_stream(&sender, &recipient, &token, &1_000, &1_000);
+    client.mint_stream_position(&id, &sender, &recipient, &token, &1, &0, &1_000, &false);
+
+    advance(&env, 1_000);
+    client.withdraw(&recipient, &id);
+    client.close_stream(&sender, &id);
+
+    env.as_contract(&client.address, || {
+        let persistent = env.storage().persistent();
+        assert!(!persistent.has(&types::DataKey::StreamPosition(id, PositionRole::Sender)));
+        assert!(!persistent.has(&types::DataKey::StreamPosition(id, PositionRole::Recipient)));
+    });
+}
+
+// ─── #1973: checked arithmetic in schedule validation ──────────────────────
+
+#[test]
+fn test_create_stream_with_cliff_overflow_returns_arithmetic_overflow() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token, _) = create_token(&env);
+    let client = create_contract(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    mint(&env, &token, &sender, 1_000);
+    advance(&env, 1);
+
+    let result = client.try_create_stream_with_cliff(
+        &sender,
+        &recipient,
+        &token,
+        &1_000,
+        &u64::MAX,
+        &u64::MAX,
+    );
+    assert_eq!(result, Err(Ok(StreamError::ArithmeticOverflow)));
+}
+
+#[test]
+fn test_step_schedule_sum_overflow_returns_arithmetic_overflow() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token, _) = create_token(&env);
+    let client = create_contract(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    mint(&env, &token, &sender, 1_000);
+
+    let steps = vec![
+        &env,
+        VestingStep {
+            unlock_time: 100,
+            unlock_amount: i128::MAX,
+        },
+        VestingStep {
+            unlock_time: 200,
+            unlock_amount: 1,
+        },
+    ];
+    let result = client.try_create_step_vesting_stream(&sender, &recipient, &token, &1_000, &steps);
+    assert_eq!(result, Err(Ok(StreamError::ArithmeticOverflow)));
+}
+
+#[test]
+fn test_conditional_milestone_sum_overflow_returns_arithmetic_overflow() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token, _) = create_token(&env);
+    let client = create_contract(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    mint(&env, &token, &sender, 1_000);
+
+    let milestones = vec![
+        &env,
+        ConditionalMilestone {
+            milestone_id: 1,
+            amount: i128::MAX,
+            condition: UnlockCondition::TimeOnly(100),
+            is_unlocked: false,
+        },
+        ConditionalMilestone {
+            milestone_id: 2,
+            amount: 1,
+            condition: UnlockCondition::TimeOnly(200),
+            is_unlocked: false,
+        },
+    ];
+    let result =
+        client.try_create_conditional_stream(&sender, &recipient, &token, &1_000, &milestones);
+    assert_eq!(result, Err(Ok(StreamError::ArithmeticOverflow)));
 }

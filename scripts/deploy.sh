@@ -7,7 +7,7 @@
 # 
 # Usage:
 #   ./scripts/deploy.sh --network testnet
-#   ./scripts/deploy.sh --network mainnet
+#   ./scripts/deploy.sh --network mainnet [--wasm-out /path/to/optimized.wasm]
 # 
 # Environment Variables Required:
 #   - DEPLOYER_SECRET: Secret key for deployment account
@@ -26,6 +26,7 @@ NC='\033[0m' # No Color
 
 # Default values
 NETWORK=""
+WASM_OUT=""
 DEPLOYER_SECRET="${DEPLOYER_SECRET:-}"
 ADMIN_ADDRESS="${ADMIN_ADDRESS:-}"
 TREASURY_ADDRESS="${TREASURY_ADDRESS:-}"
@@ -35,7 +36,17 @@ FEE_RATE_BPS="${FEE_RATE_BPS:-}"
 while [[ $# -gt 0 ]]; do
   case $1 in
     --network)
+      if [[ $# -lt 2 || -z "$2" || "$2" == --* ]]; then
+        echo -e "${RED}Error: --network requires a value${NC}"; exit 1
+      fi
       NETWORK="$2"
+      shift 2
+      ;;
+    --wasm-out)
+      if [[ $# -lt 2 || -z "$2" || "$2" == --* ]]; then
+        echo -e "${RED}Error: --wasm-out requires a path${NC}"; exit 1
+      fi
+      WASM_OUT="$2"
       shift 2
       ;;
     * )
@@ -115,7 +126,7 @@ echo -e "${GREEN}========================================${NC}"
 echo -e "${BLUE}Network:${NC} $NETWORK"
 echo -e "${BLUE}Admin:${NC} $ADMIN_ADDRESS"
 echo -e "${BLUE}Treasury:${NC} $TREASURY_ADDRESS"
-echo -e "${BLUE}Fee Rate:${NC} $FEE_RATE_BPS bps ($(echo "scale=2; $FEE_RATE_BPS / 100" | bc)%)"
+echo -e "${BLUE}Fee Rate:${NC} $FEE_RATE_BPS bps"
 echo -e "${GREEN}========================================${NC}"
 echo ""
 
@@ -139,7 +150,12 @@ if [[ ! -f "$WASM_PATH" ]]; then
 fi
 
 stellar contract optimize --wasm "$WASM_PATH"
-OPTIMIZED_WASM_PATH="${WASM_PATH%.wasm}.optimized.wasm"
+DEFAULT_OPTIMIZED_WASM_PATH="${WASM_PATH%.wasm}.optimized.wasm"
+OPTIMIZED_WASM_PATH="${WASM_OUT:-$DEFAULT_OPTIMIZED_WASM_PATH}"
+if [[ "$OPTIMIZED_WASM_PATH" != "$DEFAULT_OPTIMIZED_WASM_PATH" ]]; then
+  mkdir -p "$(dirname "$OPTIMIZED_WASM_PATH")"
+  cp "$DEFAULT_OPTIMIZED_WASM_PATH" "$OPTIMIZED_WASM_PATH"
+fi
 if [[ ! -f "$OPTIMIZED_WASM_PATH" ]]; then
   echo -e "${RED}Error: Optimized WASM file not found${NC}"
   exit 1
@@ -165,7 +181,7 @@ if ! DEPLOY_OUTPUT=$(stellar contract deploy \
 fi
 
 # Extract contract ID from output
-CONTRACT_ID=$(echo "$DEPLOY_OUTPUT" | grep -oP 'Contract ID: \K[A-Z0-9]+' || echo "")
+CONTRACT_ID=$(printf '%s\n' "$DEPLOY_OUTPUT" | sed -nE 's/.*Contract ID: ([A-Z0-9]+).*/\1/p' | head -n 1)
 if [[ -z "$CONTRACT_ID" ]]; then
   echo -e "${RED}Error: Could not extract contract ID from deployment output${NC}"
   echo "$DEPLOY_OUTPUT"
@@ -194,7 +210,8 @@ if ! INIT_OUTPUT=$(stellar contract invoke \
 fi
 
 # Extract transaction hash from output
-TX_HASH=$(echo "$INIT_OUTPUT" | grep -oP 'Transaction hash: \K[A-Z0-9]+' || echo "unknown")
+TX_HASH=$(printf '%s\n' "$INIT_OUTPUT" | sed -nE 's/.*Transaction hash: ([A-Z0-9]+).*/\1/p' | head -n 1)
+TX_HASH="${TX_HASH:-unknown}"
 echo -e "${GREEN}✓ Contract initialized successfully${NC}"
 echo ""
 
@@ -203,9 +220,13 @@ echo -e "${BLUE}Step 5: Saving deployment information...${NC}"
 cd - > /dev/null || exit 1
 
 DEPLOYMENT_INFO_FILE="deployment-info.json"
-TIMESTAMP=$(date -u +"%Y-%m-%dT%H:%M:%S.%3NZ")
+TIMESTAMP="$(date -u +"%Y-%m-%dT%H:%M:%S")Z"
 
 # Create or update deployment-info.json
+TMP_DEPLOYMENT_INFO="${DEPLOYMENT_INFO_FILE}.$$"
+cleanup() { rm -f "$TMP_DEPLOYMENT_INFO"; }
+trap cleanup EXIT
+
 if [[ -f "$DEPLOYMENT_INFO_FILE" ]]; then
   # Update existing file
   EXISTING_DATA=$(cat "$DEPLOYMENT_INFO_FILE")
@@ -220,10 +241,10 @@ if [[ -f "$DEPLOYMENT_INFO_FILE" ]]; then
       transactionHash: $txHash
     } | .lastUpdated = $lastUpdated
   ')
-  echo "$UPDATED_DATA" > "$DEPLOYMENT_INFO_FILE"
+  printf '%s\n' "$UPDATED_DATA" > "$TMP_DEPLOYMENT_INFO"
 else
   # Create new file
-  cat > "$DEPLOYMENT_INFO_FILE" << EOF
+  cat > "$TMP_DEPLOYMENT_INFO" << EOF
 {
   "$NETWORK": {
     "network": "$NETWORK",
@@ -238,6 +259,8 @@ else
 }
 EOF
 fi
+
+mv -f "$TMP_DEPLOYMENT_INFO" "$DEPLOYMENT_INFO_FILE"
 
 echo -e "${GREEN}✓ Deployment info saved to $DEPLOYMENT_INFO_FILE${NC}"
 echo ""

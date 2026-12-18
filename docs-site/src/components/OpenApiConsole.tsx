@@ -14,7 +14,7 @@ interface OpenApiConsoleProps {
 
 declare global {
   interface Window {
-    SwaggerUIBundle?: Record<string, unknown>;
+    SwaggerUIBundle?: (config: Record<string, unknown>) => unknown;
   }
 }
 
@@ -29,11 +29,14 @@ export default function OpenApiConsole({ specUrl }: OpenApiConsoleProps) {
     // console only loads when a reader reaches this page.
     const css = document.createElement("link");
     css.rel = "stylesheet";
-    css.href = "https://unpkg.com/swagger-ui-dist@5/swagger-ui.css";
+    css.href = "https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui.css";
+    css.integrity = "sha384-z/AtSaOHGn5MJ5auAHXUypohywlIWLBZo1jeGmhdpVIbCnFhxAH92cwdV41oyINc";
+    css.crossOrigin = "anonymous";
     document.head.appendChild(css);
 
     const script = document.createElement("script");
-    script.src = "https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js";
+    script.src = "https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui-bundle.js";
+    script.integrity = "sha384-fUpRgC19yPykTqzdrUbdAg8NTiu16NEKf9U12J+IJWCg8/1mEI8f2+PEIz60Wyd+";
     script.crossOrigin = "anonymous";
     script.onload = () => {
       if (window.SwaggerUIBundle && containerRef.current) {

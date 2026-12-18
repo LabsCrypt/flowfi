@@ -11,6 +11,8 @@ self.addEventListener("install", (event) => {
     caches
       .open(PAGES_CACHE)
       .then((c) => c.addAll(["/", "/dashboard"]).catch(() => undefined))
+      .then(() => caches.open(STATIC_CACHE))
+      .then((c) => c.add("/badge-72.png").catch(() => undefined))
       .then(() => self.skipWaiting()),
   );
 });
@@ -63,8 +65,10 @@ self.addEventListener("fetch", (event) => {
     event.respondWith(
       fetch(request)
         .then((response) => {
-          const copy = response.clone();
-          caches.open(PAGES_CACHE).then((c) => c.put(request, copy));
+          if (response.ok) {
+            const copy = response.clone();
+            caches.open(PAGES_CACHE).then((c) => c.put(request, copy));
+          }
           return response;
         })
         .catch(async () => (await caches.match(request)) || (await caches.match("/dashboard")) || (await caches.match("/")) || Response.error()),
@@ -74,6 +78,9 @@ self.addEventListener("fetch", (event) => {
 
   const isApi = /\/v1\/(streams|users|stats|events)/.test(url.pathname) || url.pathname.startsWith("/api/");
   if (isApi) {
+    // Exclude authenticated requests from API_CACHE to prevent wallet-specific data leakage across accounts.
+    const hasAuth = request.headers.has("authorization");
+    if (hasAuth) return;
     event.respondWith(staleWhileRevalidate(request, API_CACHE, { announce: true }));
     return;
   }
@@ -118,11 +125,24 @@ self.addEventListener('notificationclick', (event) => {
       .then((clients) => {
         for (const client of clients) {
           if ('focus' in client) {
-            client.navigate(target);
-            return client.focus();
+            try {
+              const targetUrl = new URL(target, self.location.origin).href;
+              if (new URL(targetUrl).origin !== self.location.origin) return;
+              return client.navigate(targetUrl).then(() => client.focus()).catch(() => undefined);
+            } catch {
+              return;
+            }
           }
         }
-        if (self.clients.openWindow) return self.clients.openWindow(target);
+        if (self.clients.openWindow) {
+          try {
+            const targetUrl = new URL(target, self.location.origin).href;
+            if (new URL(targetUrl).origin !== self.location.origin) return;
+            return self.clients.openWindow(targetUrl);
+          } catch {
+            return;
+          }
+        }
       }),
   );
 });

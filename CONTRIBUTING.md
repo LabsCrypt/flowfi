@@ -5,15 +5,14 @@ Thank you for your interest in contributing to **FlowFi**
 FlowFi is a DeFi payment streaming protocol built on Stellar using Soroban smart contracts. This guide explains how to set up your local development environment and contribute effectively.
 
 Please read this document carefully before opening a Pull Request.
-
 ## Getting Help & Asking Questions
 
 Have questions before contributing? We've got you covered!
 
-- **Questions about using FlowFi?** → Start a discussion in [GitHub Discussions - Q&A](https://github.com/LabsCrypt/flowfi/discussions/categories/q-a)
+- **Questions about using FlowFi?** → [Open an Issue](https://github.com/LabsCrypt/flowfi/issues)
 - **Found a bug?** → [Open an Issue](https://github.com/LabsCrypt/flowfi/issues)
 - **Want to suggest a feature?** → [Start a Discussion - Ideas](https://github.com/LabsCrypt/flowfi/discussions/categories/ideas)
-- **Need help setting up?** → Check [Local Development Setup](#local-development-setup) or ask in Discussions
+- **Need help setting up?** → Check [Local Development Setup](#local-development-setup) or ask in Issues
 
 ### Issues vs Discussions
 
@@ -155,7 +154,7 @@ docker compose down -v
 
 ```bash
 cd backend
-npm install
+npm ci --prefix ..
 ```
 
 2. **Set Up Database**
@@ -206,7 +205,7 @@ Backend runs on: `http://localhost:3001`
 
 ```bash
 cd frontend
-npm install
+npm ci --prefix ..
 ```
 
 2. **Start Development Server**
@@ -438,7 +437,7 @@ type(scope): short description
 
 ```
 feat(frontend): add wallet balance card
-fix(backed): resolve stream validation bug
+fix(backend): resolve stream validation bug
 refactor(contracts): simplify transfer logic
 docs: update setup instructions
 ```
