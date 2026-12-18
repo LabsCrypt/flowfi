@@ -14,6 +14,7 @@ import {
   recordRpcRequest,
 } from "../lib/metrics.js";
 import { withSpan } from "../lib/tracing.js";
+import { withTimeout } from "../lib/with-timeout.js";
 import logger, { requestContext } from "../logger.js";
 import { Prisma } from "../generated/prisma/index.js";
 import "../lib/stream-id.js";
@@ -28,6 +29,9 @@ import {
 
 /** Ledger rollbacks above this ceiling are escalated to dead-letter triage. */
 const REORG_ALERT_THRESHOLD_DEFAULT = 5;
+
+/** Bound on every outbound RPC call so a hung node cannot stall the poll loop. */
+const RPC_TIMEOUT_MS_DEFAULT = 10_000;
 // ─── XDR Decoding Helpers ────────────────────────────────────────────────────
 
 /** Use the ledger close time, not worker processing time, for historical state changes. */
@@ -118,6 +122,7 @@ export class SorobanEventWorker {
   private readonly contractId: string;
   private readonly server: rpc.Server;
   private readonly pollIntervalMs: number;
+  private readonly rpcTimeoutMs: number;
   private readonly startLedger: number;
   /** Ledger rollbacks larger than this are escalated to dead-letter triage. */
   private readonly reorgAlertThreshold: number;
@@ -150,6 +155,13 @@ export class SorobanEventWorker {
       process.env.INDEXER_POLL_INTERVAL_MS ?? "5000",
       10,
     );
+    const rpcTimeoutMs = Number(
+      process.env.SOROBAN_RPC_TIMEOUT_MS ?? RPC_TIMEOUT_MS_DEFAULT,
+    );
+    this.rpcTimeoutMs =
+      Number.isFinite(rpcTimeoutMs) && rpcTimeoutMs > 0
+        ? rpcTimeoutMs
+        : RPC_TIMEOUT_MS_DEFAULT;
     this.startLedger = parseInt(process.env.INDEXER_START_LEDGER ?? "0", 10);
     this.reorgAlertThreshold = parseInt(
       process.env.INDEXER_REORG_ALERT_THRESHOLD ??
@@ -387,10 +399,14 @@ export class SorobanEventWorker {
     let next = Math.max(0, startLedger);
     while (next <= endLedger) {
       const limit = Math.min(PAGE_SIZE, endLedger - next + 1);
-      const response = await this.server.getLedgers({
-        startLedger: next,
-        pagination: { limit },
-      });
+      const response = await withTimeout(
+        this.server.getLedgers({
+          startLedger: next,
+          pagination: { limit },
+        }),
+        this.rpcTimeoutMs,
+        "soroban getLedgers",
+      );
       const ledgers = response.ledgers ?? [];
       for (const info of ledgers) {
         headers.set(info.sequence, {
@@ -499,7 +515,11 @@ export class SorobanEventWorker {
     const rpcStart = Date.now();
     let response: Awaited<ReturnType<rpc.Server["getEvents"]>>;
     try {
-      response = await this.server.getEvents(params);
+      response = await withTimeout(
+        this.server.getEvents(params),
+        this.rpcTimeoutMs,
+        "soroban getEvents",
+      );
       recordRpcRequest("getEvents", (Date.now() - rpcStart) / 1000, "success");
     } catch (err) {
       recordRpcRequest("getEvents", (Date.now() - rpcStart) / 1000, "error");
@@ -573,6 +593,9 @@ export class SorobanEventWorker {
         }
         indexerEventsProcessedTotal.inc({ eventType, result: "processed" });
       } catch (err) {
+        this.eventsFailed += 1;
+        this.lastErrorAt = new Date();
+        this.recordOutcome(false);
         indexerEventsProcessedTotal.inc({ eventType, result: "quarantined" });
         logger.error(
           `[SorobanWorker] Failed to process event ${event.id}:`,

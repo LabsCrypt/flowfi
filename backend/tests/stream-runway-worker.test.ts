@@ -11,8 +11,11 @@ const { prismaMock, sseMock } = vi.hoisted(() => ({
   },
 }));
 
+const webhookMock = vi.hoisted(() => ({ dispatchWebhookEvent: vi.fn() }));
+
 vi.mock('../src/lib/prisma.js', () => ({ prisma: prismaMock }));
 vi.mock('../src/services/sse.service.js', () => ({ sseService: sseMock }));
+vi.mock('../src/services/webhook.service.js', () => webhookMock);
 
 import { runStreamRunwayCheck } from '../src/workers/stream-runway-worker.js';
 
@@ -46,6 +49,7 @@ describe('runStreamRunwayCheck query bounds (#1899)', () => {
     vi.clearAllMocks();
     prismaMock.alertHistory.create.mockResolvedValue({});
     prismaMock.alertHistory.findMany.mockResolvedValue([]);
+    webhookMock.dispatchWebhookEvent.mockResolvedValue(undefined);
   });
 
   it('pages through streams and dedups per page, not per stream', async () => {
@@ -88,5 +92,52 @@ describe('runStreamRunwayCheck query bounds (#1899)', () => {
       expect.objectContaining({ data: expect.objectContaining({ streamId: 2n }) }),
     );
     expect(sseMock.broadcastToStream).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('runStreamRunwayCheck alert ordering and overlap (#2008)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    prismaMock.alertHistory.create.mockResolvedValue({});
+    prismaMock.alertHistory.findMany.mockResolvedValue([]);
+    webhookMock.dispatchWebhookEvent.mockResolvedValue(undefined);
+  });
+
+  it('records alert history before sending the alert', async () => {
+    const callOrder: string[] = [];
+    prismaMock.stream.findMany.mockResolvedValueOnce([makeStream(1)]);
+    prismaMock.alertHistory.create.mockImplementation(async () => {
+      callOrder.push('history');
+      return {};
+    });
+    sseMock.broadcastToStream.mockImplementation(() => {
+      callOrder.push('alert');
+    });
+
+    await runStreamRunwayCheck();
+
+    expect(callOrder).toEqual(['history', 'alert']);
+  });
+
+  it('skips a stream already being processed by an overlapping sweep', async () => {
+    prismaMock.stream.findMany.mockImplementation(async () => [makeStream(1)]);
+    let release!: () => void;
+    webhookMock.dispatchWebhookEvent.mockImplementationOnce(
+      () => new Promise<void>((resolve) => { release = resolve; }),
+    );
+
+    const first = runStreamRunwayCheck();
+    await vi.waitFor(() => expect(webhookMock.dispatchWebhookEvent).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(sseMock.broadcastToStream).toHaveBeenCalledTimes(1));
+
+    const second = runStreamRunwayCheck();
+    await vi.waitFor(() => expect(prismaMock.stream.findMany).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(prismaMock.alertHistory.findMany).toHaveBeenCalledTimes(4));
+
+    expect(prismaMock.alertHistory.create).toHaveBeenCalledTimes(1);
+    expect(sseMock.broadcastToStream).toHaveBeenCalledTimes(1);
+
+    release();
+    await Promise.all([first, second]);
   });
 });

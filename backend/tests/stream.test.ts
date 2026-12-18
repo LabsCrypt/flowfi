@@ -40,6 +40,10 @@ vi.mock('../src/services/sorobanService.js', async (importOriginal) => ({
 import app from '../src/app.js';
 import { prisma } from '../src/lib/prisma.js';
 
+/** A format-valid Stellar account id, so summary address validation lets tests through. */
+const stellarAddress = (seed: string) =>
+  `G${seed.toUpperCase().replace(/[^A-Z2-7]/g, 'A').padEnd(55, 'A').slice(0, 55)}`;
+
 // Mock Prisma so tests don't require a real DB connection
 vi.mock('../src/lib/prisma.js', () => ({
   withReplicaFallback: (query: (client: any) => unknown) => Promise.resolve(query(prisma)),
@@ -258,7 +262,7 @@ describe('GET /v1/users/:address/summary', () => {
       .mockResolvedValueOnce([])
       .mockResolvedValueOnce([]);
 
-    const address = 'GZERO000000000000000000000000000000000000000000000000000000';
+    const address = stellarAddress('ZERO');
     const response = await request(app).get(`/v1/users/${address}/summary`);
 
     expect(response.status).toBe(200);
@@ -356,7 +360,7 @@ describe('GET /v1/users/:address/summary', () => {
         },
       ]);
 
-    const address = 'GACCURATE00000000000000000000000000000000000000000000000000';
+    const address = stellarAddress('ACCURATE');
     const response = await request(app).get(`/v1/users/${address}/summary`);
 
     expect(response.status).toBe(200);
@@ -394,7 +398,7 @@ describe('GET /v1/users/:address/summary', () => {
       }])
       .mockResolvedValueOnce([]);
 
-    const address = 'GCACHE000000000000000000000000000000000000000000000000000000';
+    const address = stellarAddress('CACHE');
 
     const first = await request(app).get(`/v1/users/${address}/summary`);
     const second = await request(app).get(`/v1/users/${address}/summary`);
@@ -402,5 +406,16 @@ describe('GET /v1/users/:address/summary', () => {
     expect(first.status).toBe(200);
     expect(second.status).toBe(200);
     expect(prisma.stream.findMany).toHaveBeenCalledTimes(2);
+  });
+
+  it('rejects an invalid address with the standard error envelope (Issue #2004)', async () => {
+    const response = await request(app).get('/v1/users/NOT_A_KEY/summary');
+
+    expect(response.status).toBe(400);
+    expect(response.body.error).toMatchObject({
+      code: 'INVALID_ADDRESS',
+      message: 'Invalid Stellar address',
+    });
+    expect(prisma.stream.findMany).not.toHaveBeenCalled();
   });
 });
