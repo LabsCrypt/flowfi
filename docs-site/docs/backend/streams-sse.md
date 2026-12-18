@@ -7,7 +7,7 @@ title: SSE & WebSocket streams
 The dashboard does not poll: the backend pushes indexed events over
 Server-Sent Events (WebSocket for the charts pane).
 
-- `GET /api/v1/events/stream` — SSE feed of contract events filtered by the
+- `GET /v1/events/subscribe` — SSE feed of contract events filtered by the
   caller's wallet. Heartbeat every 25s keeps proxies from idling the
   connection out.
 - Reconnects are safe: clients send `Last-Event-ID`, and the server replays

@@ -117,14 +117,14 @@ docker compose down -v
 
 ```bash
 cd frontend
-npm install
+npm ci --prefix ..
 npm run dev
 ```
 ### Backend (Manual)
 
 ```bash
 cd backend
-npm install
+npm ci --prefix ..
 npm run dev
 ```
 

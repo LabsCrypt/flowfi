@@ -9,7 +9,7 @@ indexer that mirrors chain state into PostgreSQL.
 
 ## Responsibilities
 
-1. **REST API** (`/api/v1/...`) — invoice/stream CRUD, withdraw proxy, user
+1. **REST API** (`/v1/...`) — invoice/stream CRUD, withdraw proxy, user
    summaries, and (#1480) the analytics endpoints.
 2. **Event ingestion** — a worker tails Soroban events and writes them to
    Postgres (see [event ingestion](/backend/event-ingestion)).

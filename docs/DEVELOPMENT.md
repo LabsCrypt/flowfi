@@ -328,7 +328,7 @@ cargo build --target wasm32-unknown-unknown --release
 
 ## Links
 
-* Architecture: `ARCHITECTURE.md`
+* [Architecture](ARCHITECTURE.md)
 * Backend: `backend/`
 * Frontend: `frontend/`
 * Contracts: `contracts/stream_contract`
