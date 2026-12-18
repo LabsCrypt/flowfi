@@ -20,6 +20,26 @@ updates:
           - "minor"
           - "patch"
 
+  # Standalone publishable packages and the documentation site each keep their
+  # own lockfile, so they need dedicated Dependabot roots.
+  - package-ecosystem: "npm"
+    directory: "/packages/flowfi-sdk"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: "npm"
+    directory: "/packages/flowfi-react"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: "npm"
+    directory: "/docs-site"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+
   # ── Cargo: contracts ───────────────────────────────────────────────────────
   # Rust/soroban-sdk crate updates (including security patches) for the
   # Soroban contracts under /contracts. Schedule mirrors the npm entry above.
