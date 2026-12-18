@@ -36,5 +36,20 @@
   "offline.lastSynced": "Hors ligne (dernière synchro {time})",
   "offline.justNow": "à l'instant",
   "offline.minutesAgo": "il y a {count} min",
-  "offline.never": "jamais"
+  "offline.never": "jamais",
+  "activity.title": "Activité des flux",
+  "activity.subtitle": "Suivez tous les événements de vos flux de paiement entrants et sortants.",
+  "activity.exportCsv": "Exporter en CSV",
+  "activity.tabsLabel": "Filtrer l'activité par type d'événement",
+  "activity.tab.all": "Tous",
+  "activity.tab.created": "Créés",
+  "activity.tab.withdrawals": "Retraits",
+  "activity.tab.topUps": "Recharges",
+  "activity.tab.cancellations": "Annulations",
+  "activity.tab.pausedResumed": "En pause/Repris",
+  "activity.loadMore": "Charger plus d'activité",
+  "activity.retry": "Réessayer",
+  "activity.accessDenied": "Accès refusé",
+  "activity.connectWallet": "Connectez votre portefeuille pour consulter l'historique de vos flux.",
+  "activity.error": "Échec du chargement de l'activité. Veuillez réessayer."
 }

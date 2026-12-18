@@ -36,5 +36,20 @@
   "offline.lastSynced": "Sin conexión (última sincronización {time})",
   "offline.justNow": "ahora mismo",
   "offline.minutesAgo": "hace {count} min",
-  "offline.never": "nunca"
+  "offline.never": "nunca",
+  "activity.title": "Actividad de flujos",
+  "activity.subtitle": "Sigue todos los eventos de tus flujos de pago entrantes y salientes.",
+  "activity.exportCsv": "Exportar CSV",
+  "activity.tabsLabel": "Filtra la actividad por tipo de evento",
+  "activity.tab.all": "Todos",
+  "activity.tab.created": "Creados",
+  "activity.tab.withdrawals": "Retiros",
+  "activity.tab.topUps": "Recargas",
+  "activity.tab.cancellations": "Cancelaciones",
+  "activity.tab.pausedResumed": "Pausados/Reanudados",
+  "activity.loadMore": "Cargar más actividad",
+  "activity.retry": "Reintentar",
+  "activity.accessDenied": "Acceso denegado",
+  "activity.connectWallet": "Conecta tu billetera para ver el historial de tus flujos.",
+  "activity.error": "No se pudo obtener la actividad. Inténtalo de nuevo."
 }

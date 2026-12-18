@@ -10,22 +10,39 @@ import { formatAmount } from "@/utils/amount";
 import { downloadCSV } from "@/utils/csvExport";
 import { getApiBaseUrl } from "@/lib/api/_shared";
 import { useAsyncPageData } from "@/hooks/useAsyncPageData";
+import { useI18n } from "@/context/i18n-provider";
+import type { TranslationKey } from "@/locales";
 import { logger } from "@/lib/logger";
 
 const PAGE_SIZE = 10;
 const API_BASE_URL = getApiBaseUrl();
 
-const TABS = [
-  { id: "ALL", label: "All" },
-  { id: "CREATED", label: "Created" },
-  { id: "WITHDRAWN", label: "Withdrawals" },
-  { id: "TOPPED_UP", label: "Top-ups" },
-  { id: "CANCELLED", label: "Cancellations" },
-  { id: "PAUSED", label: "Paused/Resumed" },
+const TABS: { id: string; labelKey: TranslationKey }[] = [
+  { id: "ALL", labelKey: "activity.tab.all" },
+  { id: "CREATED", labelKey: "activity.tab.created" },
+  { id: "WITHDRAWN", labelKey: "activity.tab.withdrawals" },
+  { id: "TOPPED_UP", labelKey: "activity.tab.topUps" },
+  { id: "CANCELLED", labelKey: "activity.tab.cancellations" },
+  { id: "PAUSED", labelKey: "activity.tab.pausedResumed" },
 ];
+
+/**
+ * Parse a backend amount into a bigint without throwing. Backend amounts are
+ * raw stroop integers, but a malformed payload (decimal string, garbage, or
+ * an empty value) must degrade to "0" instead of crashing CSV export.
+ */
+const toSafeBigInt = (raw: string): bigint | null => {
+  if (!/^\d+$/.test(raw)) return null;
+  try {
+    return BigInt(raw);
+  } catch {
+    return null;
+  }
+};
 
 export default function ActivityContent() {
   const { session, status } = useWallet();
+  const { t } = useI18n();
   const [events, setEvents] = useState<BackendStreamEvent[]>([]);
   const [activeTab, setActiveTab] = useState("ALL");
   const [loading, setLoading] = useState(false);
@@ -68,12 +85,17 @@ export default function ActivityContent() {
         logger.error("Failed to fetch activity:", error);
         if (!append) setEvents([]);
         setHasMore(false);
-        setError("Failed to fetch activity. Please try again.");
+        setError(t("activity.error"));
       } finally {
-        setLoading(false);
+        // An aborted request belongs to a superseded fetch (tab switch,
+        // unmount, newer page load). Clearing the spinner here would wipe the
+        // loading state of whichever request replaced it.
+        if (!signal?.aborted) {
+          setLoading(false);
+        }
       }
     },
-    [session],
+    [session, t],
   );
 
   useEffect(() => {
@@ -101,23 +123,30 @@ export default function ActivityContent() {
   });
 
   const handleExportCSV = () => {
-    const csvData = events.map(event => ({
+    const csvData = events.map((event) => {
+      const rawAmount = typeof event.amount === "string" ? event.amount.trim() : "";
+      const amount = rawAmount ? toSafeBigInt(rawAmount) : null;
+      if (rawAmount && amount === null) {
+        logger.warn("Skipping malformed activity amount during CSV export:", rawAmount);
+      }
+      return {
         'Stream ID': event.streamId,
         'Event Type': event.eventType,
-        'Amount': event.amount ? formatAmount(BigInt(event.amount), 7) : '0',
+        'Amount': amount !== null ? formatAmount(amount, 7) : '0',
         'Timestamp': new Date(event.timestamp * 1000).toLocaleString(),
         'Transaction Hash': event.transactionHash,
         'Ledger': event.ledgerSequence,
-    }));
+      };
+    });
     downloadCSV(csvData, `flowfi-activity-${Date.now()}.csv`);
   };
 
   if (!view.isEnabled) {
     return (
       <div className="flex flex-col items-center justify-center min-h-[60vh] text-center">
-        <h1 className="text-2xl font-bold mb-2 text-white">Access Denied</h1>
+        <h1 className="text-2xl font-bold mb-2 text-white">{t("activity.accessDenied")}</h1>
         <p className="text-slate-400">
-          Please connect your wallet to view your stream history.
+          {t("activity.connectWallet")}
         </p>
       </div>
     );
@@ -127,9 +156,9 @@ export default function ActivityContent() {
     <main className="max-w-4xl mx-auto py-8 px-4 sm:px-6">
       <header className="mb-8 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
-          <h1 className="text-3xl font-bold text-white mb-2">Stream Activity</h1>
+          <h1 className="text-3xl font-bold text-white mb-2">{t("activity.title")}</h1>
           <p className="text-slate-400">
-            Track all your incoming and outgoing payment stream events.
+            {t("activity.subtitle")}
           </p>
         </div>
         <Button
@@ -140,15 +169,22 @@ export default function ActivityContent() {
           className="sm:w-auto w-full"
         >
           <Download className="h-4 w-4 mr-2" />
-          Export CSV
+          {t("activity.exportCsv")}
         </Button>
       </header>
 
       {/* Tabs */}
-      <div className="flex gap-2 overflow-x-auto pb-4 mb-6 no-scrollbar">
+      <div
+        role="tablist"
+        aria-label={t("activity.tabsLabel")}
+        className="flex gap-2 overflow-x-auto pb-4 mb-6 no-scrollbar"
+      >
         {TABS.map((tab) => (
           <button
             key={tab.id}
+            type="button"
+            role="tab"
+            aria-selected={activeTab === tab.id}
             onClick={() => {
               setActiveTab(tab.id);
               setPage(1);
@@ -159,7 +195,7 @@ export default function ActivityContent() {
                 : "bg-white/5 text-slate-400 border-white/10 hover:bg-white/10"
             }`}
           >
-            {tab.label}
+            {t(tab.labelKey)}
           </button>
         ))}
       </div>
@@ -177,7 +213,7 @@ export default function ActivityContent() {
             }}
             disabled={loading}
           >
-            Retry
+            {t("activity.retry")}
           </Button>
         </div>
       )}
@@ -191,7 +227,7 @@ export default function ActivityContent() {
             className="w-full sm:w-auto min-w-[200px]"
           >
             {loading ? <Loader2 className="h-4 w-4 animate-spin mr-2" /> : null}
-            Load More Activity
+            {t("activity.loadMore")}
           </Button>
         </div>
       )}
