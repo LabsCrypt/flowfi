@@ -26,16 +26,20 @@ DEPLOY_ONLY=false
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --pr) PR="$2"; shift 2 ;;
-    --sha) SHA="$2"; shift 2 ;;
+    --pr)
+      [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || { echo "Error: --pr requires a value" >&2; exit 1; }
+      PR="$2"; shift 2 ;;
+    --sha)
+      [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || { echo "Error: --sha requires a value" >&2; exit 1; }
+      SHA="$2"; shift 2 ;;
     --provision-db) PROVISION_ONLY=true; shift ;;
     --deploy-backend) DEPLOY_ONLY=true; shift ;;
     *) echo "Unknown option: $1" >&2; exit 1 ;;
   esac
 done
 
-if [[ -z "$PR" ]]; then
-  echo "Error: --pr <number> is required" >&2
+if [[ ! "$PR" =~ ^[1-9][0-9]*$ ]]; then
+  echo "Error: --pr must be a positive integer" >&2
   exit 1
 fi
 
@@ -43,6 +47,20 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DB_NAME="flowfi_preview_pr_${PR}"
 APP_NAME="flowfi-pr-${PR}"
 DATABASE_URL="${DATABASE_URL:-postgresql://postgres:password@127.0.0.1:5432/flowfi_preview}"
+PREVIEW_DATABASE_URL="${PREVIEW_DATABASE_URL:-}"
+
+publish_database_url() {
+  PREVIEW_DATABASE_URL="$1"
+  export PREVIEW_DATABASE_URL
+  # Keep the value when this script is invoked as a workflow step; relying on
+  # an export from a command-substitution subshell loses it in the next step.
+  if [[ -n "${GITHUB_ENV:-}" ]]; then
+    printf 'PREVIEW_DATABASE_URL=%s\n' "$PREVIEW_DATABASE_URL" >> "$GITHUB_ENV"
+  fi
+  if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+    printf 'preview_database_url=%s\n' "$PREVIEW_DATABASE_URL" >> "$GITHUB_OUTPUT"
+  fi
+}
 
 provision_db() {
   echo "==> Provisioning ephemeral database ${DB_NAME}"
@@ -55,11 +73,13 @@ provision_db() {
       -X POST "https://console.neon.tech/api/v2/projects/${NEON_PROJECT_ID}/branches" \
       -d "{\"branch\":{\"name\":\"preview-pr-${PR}\"}}" > /dev/null
     echo "Neon branch preview-pr-${PR} ready."
+    publish_database_url "${DATABASE_URL%/*}/${DB_NAME}"
     return 0
   fi
 
   if [[ -n "${SUPABASE_ACCESS_TOKEN:-}" && -n "${SUPABASE_PROJECT_REF:-}" ]]; then
     echo "Supabase branching is managed via the Supabase dashboard API; using preview schema ${DB_NAME}."
+    publish_database_url "${DATABASE_URL%/*}/${DB_NAME}"
     return 0
   fi
 
@@ -73,7 +93,7 @@ provision_db() {
     echo "psql not found — assuming service database already provides isolation."
   fi
 
-  export PREVIEW_DATABASE_URL="${DATABASE_URL%/*}/${DB_NAME}"
+  publish_database_url "${DATABASE_URL%/*}/${DB_NAME}"
   echo "PREVIEW_DATABASE_URL configured for ${DB_NAME}"
 }
 
@@ -113,8 +133,14 @@ deploy_backend() {
     if ! flyctl apps list 2>/dev/null | grep -q "${APP_NAME}"; then
       flyctl launch --name "${APP_NAME}" --region iad --no-deploy --yes || true
     fi
-    flyctl deploy --app "${APP_NAME}" --image "flowfi-backend:pr-${PR}" --strategy immediate || \
-      flyctl deploy --app "${APP_NAME}" --strategy immediate
+    LOCAL_IMAGE="flowfi-backend:pr-${PR}"
+    if ! docker image inspect "$LOCAL_IMAGE" > /dev/null 2>&1; then
+      docker build -f "${ROOT}/backend/Dockerfile" "${ROOT}/backend" -t "$LOCAL_IMAGE"
+    fi
+    IMAGE_REF="registry.fly.io/${APP_NAME}:pr-${PR}-${SHA:0:12}"
+    docker tag "$LOCAL_IMAGE" "$IMAGE_REF"
+    docker push "$IMAGE_REF"
+    flyctl deploy --app "${APP_NAME}" --image "$IMAGE_REF" --strategy immediate
     PREVIEW_URL="https://${APP_NAME}.fly.dev"
     echo "Waiting for health check at ${PREVIEW_URL}/health ..."
     for i in $(seq 1 30); do
