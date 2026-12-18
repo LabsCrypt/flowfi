@@ -62,7 +62,7 @@
 //! shipped behavior. Reads still transitively renew a stream, because the
 //! entrypoints that call them almost always write the record back.
 
-use soroban_sdk::{Address, Env, Map, Symbol, TryFromVal, Val, Vec};
+use soroban_sdk::{Address, BytesN, Env, Map, Symbol, TryFromVal, Val, Vec};
 
 /// Minimum ledgers remaining before a persistent entry is renewed.
 ///
@@ -91,8 +91,8 @@ pub const INSTANCE_BUMP_AMOUNT: u32 = 518_400;
 
 use crate::errors::StreamError;
 use crate::types::{
-    DataKey, DisputeStatus, LegacyProtocolConfig, LegacyStream, PositionRole, ProtocolConfig,
-    ProtocolFeeConfig, StorageKey, Stream, StreamPositionMetadata, VestingSchedule,
+    ConditionalMilestone, DataKey, DisputeStatus, LegacyProtocolConfig, LegacyStream, PositionRole,
+    ProtocolConfig, ProtocolFeeConfig, StorageKey, Stream, StreamPositionMetadata, VestingSchedule,
 };
 
 // ─── Version-Tolerant Decoding ────────────────────────────────────────────────
@@ -242,6 +242,65 @@ pub fn remove_stream(env: &Env, stream_id: u64) {
     env.storage()
         .persistent()
         .remove(&DataKey::Stream(stream_id));
+}
+
+/// Removes every per-stream auxiliary entry that outlives the stream record:
+/// conditional milestones, consumed attestation IDs and both position
+/// metadata entries (#1972). Missing keys are ignored, so this is safe to
+/// call for any stream shape.
+pub fn remove_stream_aux(env: &Env, stream_id: u64) {
+    let persistent = env.storage().persistent();
+    persistent.remove(&DataKey::ConditionalMilestones(stream_id));
+    persistent.remove(&DataKey::AttestedIds(stream_id));
+    persistent.remove(&DataKey::StreamPosition(stream_id, PositionRole::Sender));
+    persistent.remove(&DataKey::StreamPosition(stream_id, PositionRole::Recipient));
+}
+
+/// Loads a conditional stream's milestone list.
+///
+/// **Key:** `DataKey::ConditionalMilestones(stream_id)` in persistent storage
+/// (per-stream data must not bloat the shared instance entry). **TTL:** bumped
+/// on read.
+pub fn load_conditional_milestones(env: &Env, stream_id: u64) -> Option<Vec<ConditionalMilestone>> {
+    let key = DataKey::ConditionalMilestones(stream_id);
+    let milestones = env.storage().persistent().get(&key);
+    if milestones.is_some() {
+        bump_position_ttl(env, &key);
+    }
+    milestones
+}
+
+/// Persists a conditional stream's milestone list and renews its TTL.
+pub fn save_conditional_milestones(
+    env: &Env,
+    stream_id: u64,
+    milestones: &Vec<ConditionalMilestone>,
+) {
+    let key = DataKey::ConditionalMilestones(stream_id);
+    env.storage().persistent().set(&key, milestones);
+    bump_position_ttl(env, &key);
+}
+
+/// Loads the attestation IDs already consumed by a conditional stream.
+///
+/// **Key:** `DataKey::AttestedIds(stream_id)` in persistent storage. **TTL:**
+/// bumped on read. Returns an empty list when absent.
+pub fn load_attested_ids(env: &Env, stream_id: u64) -> Vec<BytesN<32>> {
+    let key = DataKey::AttestedIds(stream_id);
+    match env.storage().persistent().get(&key) {
+        Some(ids) => {
+            bump_position_ttl(env, &key);
+            ids
+        }
+        None => Vec::new(env),
+    }
+}
+
+/// Persists a conditional stream's consumed attestation IDs and renews its TTL.
+pub fn save_attested_ids(env: &Env, stream_id: u64, ids: &Vec<BytesN<32>>) {
+    let key = DataKey::AttestedIds(stream_id);
+    env.storage().persistent().set(&key, ids);
+    bump_position_ttl(env, &key);
 }
 
 /// Returns the stream if it exists, `None` otherwise (used by read-only queries).
