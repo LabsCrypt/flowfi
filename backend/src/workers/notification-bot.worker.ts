@@ -1,4 +1,5 @@
 import { prisma } from '../lib/prisma.js';
+import { InFlightTracker } from '../lib/in-flight.js';
 import { notificationService } from '../services/notification.service.js';
 
 const POLL_INTERVAL_MS = 60_000;
@@ -7,17 +8,22 @@ const RUNWAY_WARNING_HOURS = 24;
 export class NotificationBotWorker {
   private timer: ReturnType<typeof setInterval> | null = null;
   private readonly warned = new Set<string>();
+  private readonly inFlight = new InFlightTracker();
 
   start() {
     if (this.timer) return;
     this.timer = setInterval(() => {
-      void this.pollRunwayWarnings().catch(() => undefined);
+      void this.inFlight.track(this.pollRunwayWarnings()).catch(() => undefined);
     }, POLL_INTERVAL_MS);
   }
 
   stop() {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+  }
+
+  waitForDrain(): Promise<void> {
+    return this.inFlight.drain();
   }
 
   async notify(type: string, address: string, data: Record<string, any>): Promise<void> {
