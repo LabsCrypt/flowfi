@@ -7,11 +7,12 @@ import {
 } from "../validators/user.validator.js";
 import type { AuthenticatedRequest } from "../types/auth.types.js";
 import {
+  DEFAULT_EVENTS_PAGE_SIZE,
+  MAX_EVENTS_PAGE_SIZE,
   listEventsForWallet,
   parseEventTypeFilter,
-  resolveEventsOffset,
-  resolveEventsPageSize,
 } from "../repositories/streamEvent.repository.js";
+import { parsePagination } from "../validators/stream.validator.js";
 import * as exportService from "../services/export.service.js";
 import { sendApiError } from "../lib/api-error.js";
 
@@ -180,12 +181,14 @@ export const getUserEvents = async (
       return sendApiError(res, 400, "BAD_REQUEST", "No valid event types in `type` filter");
     }
 
-    const limit = resolveEventsPageSize(req.query["limit"]);
-    const offset = resolveEventsOffset({
-      rawOffset: req.query["offset"],
-      rawPage: req.query["page"],
-      limit,
+    const pagination = parsePagination(req.query as Record<string, unknown>, {
+      defaultLimit: DEFAULT_EVENTS_PAGE_SIZE,
+      maxLimit: MAX_EVENTS_PAGE_SIZE,
     });
+    if (!pagination.ok) {
+      return sendApiError(res, 400, "BAD_REQUEST", pagination.message);
+    }
+    const { limit, offset } = pagination;
 
     // Preserve this endpoint's historical behavior of always embedding the
     // related stream, unless the caller opts out.

@@ -50,53 +50,6 @@ export function parseEventTypeFilter(rawType: unknown): {
   return { requested, types };
 }
 
-/**
- * Resolve a validated page size from a raw `limit` query value, clamped to
- * [1, MAX_EVENTS_PAGE_SIZE] and falling back to DEFAULT_EVENTS_PAGE_SIZE
- * when missing or invalid.
- */
-export function resolveEventsPageSize(rawLimit: unknown): number {
-  const parsed = Number.parseInt(
-    typeof rawLimit === "string" ? rawLimit : String(rawLimit ?? ""),
-    10,
-  );
-  return Number.isFinite(parsed) && parsed > 0
-    ? Math.min(parsed, MAX_EVENTS_PAGE_SIZE)
-    : DEFAULT_EVENTS_PAGE_SIZE;
-}
-
-/**
- * Resolve a validated `offset` from raw `offset`/`page` query values.
- * An explicit, valid, non-negative `offset` always wins; otherwise a
- * 1-based `page` is converted to an offset using `limit`; otherwise 0.
- */
-export function resolveEventsOffset(params: {
-  rawOffset: unknown;
-  rawPage?: unknown;
-  limit: number;
-}): number {
-  const { rawOffset, rawPage, limit } = params;
-
-  const hasOffset =
-    rawOffset !== undefined && rawOffset !== null && rawOffset !== "";
-  if (hasOffset) {
-    const parsedOffset = Number.parseInt(
-      typeof rawOffset === "string" ? rawOffset : String(rawOffset),
-      10,
-    );
-    if (Number.isFinite(parsedOffset) && parsedOffset >= 0) {
-      return parsedOffset;
-    }
-  }
-
-  const parsedPage = Number.parseInt(
-    typeof rawPage === "string" ? rawPage : String(rawPage ?? ""),
-    10,
-  );
-  const page = Number.isFinite(parsedPage) && parsedPage > 0 ? parsedPage : 1;
-  return Math.max(0, (page - 1) * limit);
-}
-
 export interface ListEventsForWalletParams {
   /** Stellar public key to match as either the stream sender or recipient. */
   address: string;
@@ -139,7 +92,7 @@ export async function listEventsForWallet(
   const [events, total] = await withReplicaFallback((client) => Promise.all([
     client.streamEvent.findMany({
       where,
-      orderBy: { timestamp: "desc" },
+      orderBy: [{ timestamp: "desc" }, { id: "desc" }],
       skip: offset,
       take: limit,
       ...(includeStream ? { include: { stream: true } } : {}),

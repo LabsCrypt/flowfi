@@ -54,6 +54,7 @@ export class RpcPool {
     this.stopHealthProbes();
     void this.probeAll();
     this.probeTimer = setInterval(() => void this.probeAll(), intervalMs);
+    this.probeTimer.unref?.();
   }
 
   stopHealthProbes(): void {

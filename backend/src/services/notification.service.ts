@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import { prisma } from '../lib/prisma.js';
+import logger from '../logger.js';
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 import webpush from 'web-push';
 
@@ -137,30 +138,50 @@ export class NotificationService {
   private async sendTelegram(chatId: string, event: StreamEvent) {
     const token = process.env.TELEGRAM_BOT_TOKEN;
     if (!token) return;
-    await fetch(`${TELEGRAM_API}/bot${token}/sendMessage`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        chat_id: chatId,
-        text: `*${event.title}*\n${event.body}`,
-        parse_mode: 'Markdown',
-      }),
-    }).catch(() => undefined);
+    try {
+      const response = await fetch(`${TELEGRAM_API}/bot${token}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chat_id: chatId,
+          text: `*${event.title}*\n${event.body}`,
+          parse_mode: 'Markdown',
+        }),
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!response.ok) {
+        logger.warn('[Notification] Telegram delivery failed', {
+          status: response.status,
+        });
+      }
+    } catch (error) {
+      logger.warn('[Notification] Telegram delivery failed', { error });
+    }
   }
 
   private async sendDiscord(webhookUrl: string, event: StreamEvent) {
-    await fetch(webhookUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        embeds: [{
-          title: event.title,
-          description: event.body,
-          color: event.type === 'RUNWAY_WARNING' ? 0xf59e0b : 0x6366f1,
-          timestamp: new Date().toISOString(),
-        }],
-      }),
-    }).catch(() => undefined);
+    try {
+      const response = await fetch(webhookUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          embeds: [{
+            title: event.title,
+            description: event.body,
+            color: event.type === 'RUNWAY_WARNING' ? 0xf59e0b : 0x6366f1,
+            timestamp: new Date().toISOString(),
+          }],
+        }),
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!response.ok) {
+        logger.warn('[Notification] Discord delivery failed', {
+          status: response.status,
+        });
+      }
+    } catch (error) {
+      logger.warn('[Notification] Discord delivery failed', { error });
+    }
   }
 }
 
