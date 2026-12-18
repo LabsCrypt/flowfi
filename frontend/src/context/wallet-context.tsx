@@ -232,6 +232,20 @@ function removeStoredSession(): void {
   window.localStorage.removeItem(STORAGE_KEY);
 }
 
+async function purgeApiCaches(): Promise<void> {
+  if (typeof window === "undefined" || !("caches" in window)) {
+    return;
+  }
+
+  try {
+    const cacheNames = await caches.keys();
+    const apiCacheNames = cacheNames.filter((name) => name.startsWith("flowfi-api-"));
+    await Promise.all(apiCacheNames.map((name) => caches.delete(name)));
+  } catch {
+    // Silently fail if cache operations are not available
+  }
+}
+
 export function WalletProvider({ children }: { children: React.ReactNode }) {
   const [state, dispatch] = useReducer(walletReducer, INITIAL_STATE);
   const connectAttemptRef = useRef(0);
@@ -306,6 +320,10 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
     try {
       const nextSession = await connectWallet(walletId);
       if (attempt !== connectAttemptRef.current) return;
+      // Purge API caches when switching to a different account to prevent stale data.
+      if (state.session && state.session.publicKey !== nextSession.publicKey) {
+        void purgeApiCaches();
+      }
       dispatch({ type: "connect:success", session: nextSession });
       storeSession(nextSession);
     } catch (error) {
@@ -316,12 +334,13 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
       });
       removeStoredSession();
     }
-  }, []);
+  }, [state.session]);
 
   const disconnect = useCallback(() => {
     connectAttemptRef.current += 1;
     dispatch({ type: "disconnect" });
     removeStoredSession();
+    void purgeApiCaches();
   }, []);
 
   const value = useMemo<WalletContextValue>(
