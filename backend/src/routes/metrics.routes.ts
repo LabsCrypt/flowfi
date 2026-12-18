@@ -1,4 +1,5 @@
 import { Router, type Request, type Response } from 'express';
+import { timingSafeEqual } from 'node:crypto';
 import net from 'node:net';
 import { getMetricsRegistry, metricsContentType } from '../lib/metrics.js';
 import { sendApiError } from '../lib/api-error.js';
@@ -34,14 +35,14 @@ function parseCidrs(raw: string | undefined): string[] {
     .filter(Boolean);
 }
 
-const allowedCidrs = parseCidrs(process.env.METRICS_ALLOWED_CIDRS);
-const metricsToken = process.env.METRICS_BEARER_TOKEN;
-const isProduction = process.env.NODE_ENV === 'production';
+function allowedCidrs(): string[] {
+  return parseCidrs(process.env.METRICS_ALLOWED_CIDRS);
+}
 
 /** True when metrics should answer at all in this environment. */
 function metricsEnabled(): boolean {
-  if (allowedCidrs.length > 0 || metricsToken) return true;
-  return !isProduction;
+  if (allowedCidrs().length > 0 || process.env.METRICS_BEARER_TOKEN) return true;
+  return process.env.NODE_ENV !== 'production';
 }
 
 function clientIp(req: Request): string {
@@ -51,14 +52,14 @@ function clientIp(req: Request): string {
   return forwarded.startsWith('::ffff:') ? forwarded.slice(7) : forwarded;
 }
 
-function isAllowedIp(ip: string): boolean {
-  if (allowedCidrs.length === 0) return true;
+function isAllowedIp(ip: string, cidrs: string[]): boolean {
+  if (cidrs.length === 0) return true;
   if (!ip) return false;
 
   // BlockList only accepts the address family it was built with, so try the
   // family of the client address rather than guessing.
   const blockList = new net.BlockList();
-  for (const cidr of allowedCidrs) {
+  for (const cidr of cidrs) {
     const [address, prefix] = cidr.split('/');
     if (!address) continue;
     try {
@@ -76,10 +77,13 @@ function isAllowedIp(ip: string): boolean {
 }
 
 function hasValidToken(req: Request): boolean {
+  const metricsToken = process.env.METRICS_BEARER_TOKEN;
   if (!metricsToken) return true;
   const header = req.headers.authorization;
   if (!header?.startsWith('Bearer ')) return false;
-  return header.slice('Bearer '.length).trim() === metricsToken;
+  const provided = Buffer.from(header.slice('Bearer '.length).trim());
+  const expected = Buffer.from(metricsToken);
+  return provided.length === expected.length && timingSafeEqual(provided, expected);
 }
 
 /**
@@ -113,7 +117,7 @@ router.get('/', (req: Request, res: Response) => {
     return;
   }
 
-  if (!isAllowedIp(clientIp(req)) || !hasValidToken(req)) {
+  if (!isAllowedIp(clientIp(req), allowedCidrs()) || !hasValidToken(req)) {
     sendApiError(res, 403, 'FORBIDDEN', 'Metrics access denied');
     return;
   }

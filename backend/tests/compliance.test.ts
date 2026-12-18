@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import request from 'supertest';
+import { Keypair } from '@stellar/stellar-sdk';
 
 vi.mock('../src/lib/prisma.js', () => ({
   prisma: {
@@ -21,7 +22,7 @@ vi.mock('../src/logger.js', () => ({
 vi.mock('../src/middleware/auth.js', () => ({
   requireAuth: (req: Request, _res: Response, next: NextFunction) => {
     (req as unknown as { user: { publicKey: string } }).user = {
-      publicKey: 'GAUTHENTICATEDORGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+      publicKey: process.env.TEST_AUTH_PUBLIC_KEY ?? 'GAUTHENTICATEDORGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
     };
     next();
   },
@@ -44,11 +45,12 @@ import complianceRoutes from '../src/routes/v1/compliance.routes.js';
 import { prisma } from '../src/lib/prisma.js';
 import logger from '../src/logger.js';
 
-const USER = 'GAUTHENTICATEDORGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
-const CLEAN = 'GCLEANADDRESSAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
-const SANCTIONED = 'GOFACSANCTIONEDADDRESSAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
-const ALLOWLISTED = 'GALLOWLISTEDADDRESSAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
-const MW_SANCTIONED = 'GMWSANCTIONEDADDRESSAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
+const USER_KEYPAIR = Keypair.random();
+const USER = USER_KEYPAIR.publicKey();
+const CLEAN = Keypair.random().publicKey();
+const SANCTIONED = Keypair.random().publicKey();
+const ALLOWLISTED = Keypair.random().publicKey();
+const MW_SANCTIONED = Keypair.random().publicKey();
 
 function config(overrides: Partial<ComplianceConfig> = {}): ComplianceConfig {
   return {
@@ -544,6 +546,7 @@ describe('Compliance routes', () => {
     delete process.env.COMPLIANCE_DENYLIST;
     delete process.env.COMPLIANCE_ALLOWLIST;
     delete process.env.COMPLIANCE_PROVIDER;
+    process.env.TEST_AUTH_PUBLIC_KEY = USER;
     vi.clearAllMocks();
     (prisma.complianceAuditLog.create as any).mockResolvedValue({ id: 'audit-1' });
   });
@@ -568,13 +571,20 @@ describe('Compliance routes', () => {
       createdAt: new Date().toISOString(),
     });
 
+    const fields = { first_name: 'Ada', last_name: 'Lovelace', email_address: 'ada@example.com' };
+    const proof = USER_KEYPAIR.sign(Buffer.from(JSON.stringify({
+      organization: USER,
+      subjectAddress: CLEAN,
+      fields,
+    }))).toString('hex');
+
     const res = await request(app())
       .post('/compliance/kyc-attestation')
       .send({
         subjectAddress: CLEAN,
-        proof: 'signed-proof',
+        proof,
         proofType: 'ed25519',
-        fields: { first_name: 'Ada', last_name: 'Lovelace', email_address: 'ada@example.com' },
+        fields,
       });
 
     expect(res.status).toBe(201);
@@ -588,6 +598,27 @@ describe('Compliance routes', () => {
       .post('/compliance/kyc-attestation')
       .send({ subjectAddress: CLEAN, fields: { first_name: 'Ada' } });
 
+    expect(res.status).toBe(400);
+    expect(prisma.kycAttestation.create).not.toHaveBeenCalled();
+  });
+
+  it('rejects invalid addresses and organizations that differ from the authenticated wallet', async () => {
+    const invalidAddress = await request(app())
+      .post('/compliance/kyc-attestation')
+      .send({ subjectAddress: 'not-a-stellar-key', proof: 'sig', fields: { first_name: 'Ada' } });
+    expect(invalidAddress.status).toBe(400);
+
+    const mismatchedOrganization = await request(app())
+      .post('/compliance/kyc-attestation')
+      .send({ organization: Keypair.random().publicKey(), subjectAddress: CLEAN, proof: 'sig', fields: { first_name: 'Ada' } });
+    expect(mismatchedOrganization.status).toBe(400);
+    expect(prisma.kycAttestation.create).not.toHaveBeenCalled();
+  });
+
+  it('rejects invalid Ed25519 signatures', async () => {
+    const res = await request(app())
+      .post('/compliance/kyc-attestation')
+      .send({ subjectAddress: CLEAN, proof: '00'.repeat(64), proofType: 'stellar-signature', fields: { first_name: 'Ada' } });
     expect(res.status).toBe(400);
     expect(prisma.kycAttestation.create).not.toHaveBeenCalled();
   });
@@ -614,6 +645,11 @@ describe('Compliance routes', () => {
 
   it('returns 400 when screening without an address', async () => {
     const res = await request(app()).post('/compliance/screen').send({});
+    expect(res.status).toBe(400);
+  });
+
+  it('rejects invalid Stellar addresses when screening', async () => {
+    const res = await request(app()).post('/compliance/screen').send({ address: 'not-a-stellar-key' });
     expect(res.status).toBe(400);
   });
 

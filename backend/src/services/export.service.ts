@@ -141,10 +141,16 @@ export function mapEventToTransaction(
  */
 export function transactionToCSVRow(record: TransactionRecord): string {
   const escapeCSV = (value: string): string => {
-    if (value.includes(",") || value.includes('"') || value.includes("\n")) {
-      return `"${value.replace(/"/g, '""')}"`;
+    const safeValue = /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
+    if (
+      safeValue.includes(",") ||
+      safeValue.includes('"') ||
+      safeValue.includes("\n") ||
+      safeValue.includes("\r")
+    ) {
+      return `"${safeValue.replace(/"/g, '""')}"`;
     }
-    return value;
+    return safeValue;
   };
 
   return [
@@ -192,7 +198,6 @@ export async function streamTransactionCSV(
   const filename = `flowfi-statement-${userAddress}-${new Date().toISOString().split("T")[0]}.csv`;
   res.setHeader("Content-Type", "text/csv; charset=utf-8");
   res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
-  res.setHeader("Transfer-Encoding", "chunked");
 
   // Write CSV header
   res.write(CSV_HEADERS + "\n");
@@ -299,7 +304,6 @@ export async function streamTransactionJSON(
   const filename = `flowfi-statement-${userAddress}-${new Date().toISOString().split("T")[0]}.json`;
   res.setHeader("Content-Type", "application/json; charset=utf-8");
   res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
-  res.setHeader("Transfer-Encoding", "chunked");
 
   // Start JSON array
   res.write('{"transactions":[');

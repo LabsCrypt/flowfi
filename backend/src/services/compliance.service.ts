@@ -14,6 +14,7 @@
  * do not re-hit an external provider.
  */
 import { readFileSync } from 'node:fs';
+import { Keypair, StrKey } from '@stellar/stellar-sdk';
 import logger from '../logger.js';
 import { cache, getPublisher, isRedisAvailable } from '../lib/redis.js';
 import { prisma } from '../lib/prisma.js';
@@ -42,6 +43,32 @@ export class ComplianceScreeningError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'ComplianceScreeningError';
+  }
+}
+
+/** Verify an attestation signature over its canonical JSON payload. */
+export function verifyKycAttestationProof(input: {
+  organization: string;
+  subjectAddress: string;
+  sep9Fields: Record<string, unknown>;
+  proof: string;
+}): boolean {
+  if (!StrKey.isValidEd25519PublicKey(input.organization) || !/^[0-9a-fA-F]{128}$/.test(input.proof)) {
+    return false;
+  }
+
+  const payload = Buffer.from(
+    JSON.stringify({
+      organization: input.organization,
+      subjectAddress: input.subjectAddress,
+      fields: input.sep9Fields,
+    }),
+  );
+
+  try {
+    return Keypair.fromPublicKey(input.organization).verify(payload, Buffer.from(input.proof, 'hex'));
+  } catch {
+    return false;
   }
 }
 

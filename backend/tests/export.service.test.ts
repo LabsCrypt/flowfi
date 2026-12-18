@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import {
   getProtocolFeeForEvent,
   mapEventToTransaction,
+  transactionToCSVRow,
   streamTransactionCSV,
   streamTransactionJSON,
 } from "../src/services/export.service.js";
@@ -25,6 +26,28 @@ describe("Export Service - Issues #1700 & #1701", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  describe("CSV formula injection", () => {
+    const baseRecord = {
+      timestamp: "2024-01-01T00:00:00.000Z",
+      streamId: "1",
+      transactionHash: "hash",
+      eventType: "WITHDRAWN",
+      direction: "outgoing",
+      counterpartyAddress: "GCOUNTERPARTY",
+      tokenContract: "CTOKEN",
+      grossAmountStroops: "100",
+      grossAmountFormatted: "0.0000100",
+      protocolFeeDeducted: "0",
+      netAmount: "0.0000100",
+    };
+
+    it.each(["=", "+", "-", "@", "\t", "\r"])("neutralizes a leading %j", (prefix) => {
+      const row = transactionToCSVRow({ ...baseRecord, timestamp: `${prefix}1+1` });
+      expect(row.startsWith(`"'${prefix}1+1"`)).toBe(prefix === "\r");
+      if (prefix !== "\r") expect(row.startsWith(`'${prefix}1+1,`)).toBe(true);
+    });
   });
 
   describe("Issue #1700: Use indexed protocol fees in accounting exports", () => {
@@ -161,6 +184,7 @@ describe("Export Service - Issues #1700 & #1701", () => {
       expect(mockRes.headersSent).toBe(true); // res.write(CSV_HEADERS) happened
       expect(mockRes.destroyed).toBe(true);
       expect(mockRes.destroyError?.message).toBe("Database connection dropped mid-stream");
+      expect(mockRes.setHeader).not.toHaveBeenCalledWith("Transfer-Encoding", "chunked");
     });
 
     it("terminates JSON export with res.destroy when database fails after headersSent", async () => {
@@ -173,6 +197,7 @@ describe("Export Service - Issues #1700 & #1701", () => {
       expect(mockRes.headersSent).toBe(true); // res.write('{"transactions":[') happened
       expect(mockRes.destroyed).toBe(true);
       expect(mockRes.destroyError?.message).toBe("Database error mid-json");
+      expect(mockRes.setHeader).not.toHaveBeenCalledWith("Transfer-Encoding", "chunked");
     });
 
     it("handles fallback to res.end() if res.destroy is unavailable", async () => {
