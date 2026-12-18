@@ -162,6 +162,7 @@ export function startMemoryCacheSweep(intervalMs?: number): void {
   const ms = intervalMs ?? (Number.isFinite(configuredMs) ? configuredMs : 60000);
   
   sweepInterval = setInterval(() => cache.cleanup(), ms);
+  sweepInterval.unref?.();
 }
 
 /**

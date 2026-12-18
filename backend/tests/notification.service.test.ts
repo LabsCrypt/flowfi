@@ -23,8 +23,18 @@ const { prismaMock, webpushMock } = vi.hoisted(() => ({
   },
 }));
 
+const loggerMock = vi.hoisted(() => ({
+  info: vi.fn(),
+  warn: vi.fn(),
+  error: vi.fn(),
+}));
+
 vi.mock('../src/lib/prisma.js', () => ({
   prisma: prismaMock,
+}));
+
+vi.mock('../src/logger.js', () => ({
+  default: loggerMock,
 }));
 
 vi.mock('web-push', () => ({
@@ -75,6 +85,34 @@ describe('NotificationService', () => {
   });
 
   describe('dispatch - failure isolation', () => {
+    it('times out webhook requests and logs non-OK responses', async () => {
+      prismaMock.pushSubscription.findMany.mockResolvedValue([]);
+      prismaMock.notificationChannel.findUnique.mockResolvedValue({
+        address: 'GUSER123',
+        telegramChatId: '12345678',
+        discordWebhook: 'https://discord.com/api/webhooks/123/abc',
+      });
+      fetchMock.mockResolvedValue(new Response(null, { status: 503 }));
+
+      const service = new NotificationService();
+      await service.dispatch(sampleEvent);
+
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      for (const [, options] of fetchMock.mock.calls) {
+        expect(options).toEqual(expect.objectContaining({
+          signal: expect.any(AbortSignal),
+        }));
+      }
+      expect(loggerMock.warn).toHaveBeenCalledWith(
+        '[Notification] Telegram delivery failed',
+        { status: 503 },
+      );
+      expect(loggerMock.warn).toHaveBeenCalledWith(
+        '[Notification] Discord delivery failed',
+        { status: 503 },
+      );
+    });
+
     it('attempts Telegram and Discord even when WebPush delivery fails', async () => {
       prismaMock.pushSubscription.findMany.mockResolvedValue([samplePushSub]);
       prismaMock.notificationChannel.findUnique.mockResolvedValue({

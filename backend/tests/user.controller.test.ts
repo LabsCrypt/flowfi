@@ -207,7 +207,7 @@ describe('User Controller', () => {
       expect(res.status).toHaveBeenCalledWith(200);
       expect(prisma.streamEvent.findMany).toHaveBeenCalledWith(
         expect.objectContaining({
-          orderBy: { timestamp: 'desc' },
+          orderBy: [{ timestamp: 'desc' }, { id: 'desc' }],
         }),
       );
       expect(res.json).toHaveBeenCalledWith(expect.objectContaining({
@@ -216,6 +216,22 @@ describe('User Controller', () => {
         limit: 10,
         offset: 0
       }));
+    });
+
+    it.each([
+      [{ limit: 'abc' }, 'limit must be a positive integer'],
+      [{ offset: '-1' }, 'offset must be a non-negative integer'],
+    ])('returns 400 for invalid pagination %o', async (query, message) => {
+      req.params = { publicKey: VIEWER };
+      req.query = query;
+
+      await getUserEvents(req as Request, res as Response, next);
+
+      expect(res.status).toHaveBeenCalledWith(400);
+      expect(res.json).toHaveBeenCalledWith({
+        error: { code: 'BAD_REQUEST', message },
+      });
+      expect(prisma.streamEvent.findMany).not.toHaveBeenCalled();
     });
 
     it('includes the related stream by default', async () => {
