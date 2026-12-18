@@ -46,7 +46,7 @@ export const DisconnectConfirmModal: React.FC<DisconnectConfirmModalProps> = ({
     >
       <div
         ref={dialogRef}
-        className="relative w-full max-w-md rounded-3xl border border-white/10 dark:border-black/10 bg-zinc-900 dark:bg-white p-6 md:p-8 shadow-2xl space-y-6 text-white dark:text-black"
+        className="relative w-full max-w-md rounded-3xl border border-black/10 dark:border-white/10 bg-white dark:bg-zinc-900 p-6 md:p-8 shadow-2xl space-y-6 text-zinc-900 dark:text-white"
       >
         {/* Header */}
         <div className="flex items-start justify-between">
@@ -58,7 +58,7 @@ export const DisconnectConfirmModal: React.FC<DisconnectConfirmModalProps> = ({
               <h2 id="disconnect-confirm-modal-title" className="text-xl font-semibold tracking-tight">
                 Disconnect Wallet?
               </h2>
-              <p className="text-xs text-white/60 dark:text-black/60 mt-0.5">
+              <p className="text-xs text-zinc-900/60 dark:text-white/60 mt-0.5">
                 Confirm wallet disconnection
               </p>
             </div>
@@ -68,7 +68,7 @@ export const DisconnectConfirmModal: React.FC<DisconnectConfirmModalProps> = ({
             onClick={onClose}
             disabled={isSubmitting}
             aria-label="Close"
-            className="p-1 rounded-lg text-white/50 dark:text-black/50 hover:text-white dark:hover:text-black hover:bg-white/10 dark:hover:bg-black/10 transition-colors disabled:opacity-50"
+            className="p-1 rounded-lg text-zinc-900/50 dark:text-white/50 hover:text-zinc-900 dark:hover:text-white hover:bg-black/10 dark:hover:bg-white/10 transition-colors disabled:opacity-50"
           >
             <X size={18} />
           </button>
@@ -80,7 +80,7 @@ export const DisconnectConfirmModal: React.FC<DisconnectConfirmModalProps> = ({
             Are you sure you want to disconnect your wallet? Disconnecting will end your active session and any unsaved stream views or forms may be reset.
           </p>
           {walletAddress && (
-            <div className="px-4 py-3 rounded-xl bg-black/40 dark:bg-black/5 border border-white/10 dark:border-black/10 text-xs font-mono text-white/70 dark:text-black/70 truncate">
+            <div className="px-4 py-3 rounded-xl bg-black/5 dark:bg-white/10 border border-black/10 dark:border-white/10 text-xs font-mono text-zinc-900/70 dark:text-white/70 truncate">
               {walletAddress}
             </div>
           )}
@@ -92,7 +92,7 @@ export const DisconnectConfirmModal: React.FC<DisconnectConfirmModalProps> = ({
             type="button"
             onClick={onClose}
             disabled={isSubmitting}
-            className="px-5 py-2.5 text-sm font-medium rounded-xl border border-white/10 dark:border-black/10 text-white/80 dark:text-black/80 hover:bg-white/5 dark:hover:bg-black/5 transition-all disabled:opacity-50"
+            className="px-5 py-2.5 text-sm font-medium rounded-xl border border-black/10 dark:border-white/10 text-zinc-900/80 dark:text-white/80 hover:bg-black/5 dark:hover:bg-white/5 transition-all disabled:opacity-50"
           >
             Cancel
           </button>
