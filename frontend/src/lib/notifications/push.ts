@@ -1,3 +1,5 @@
+import { getApiBaseUrl } from '@/lib/api/_shared';
+
 const VAPID_PUBLIC_KEY = process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY ?? '';
 
 /** Convert the VAPID public key (base64url) into the Uint8Array PushManager expects. */
@@ -46,7 +48,7 @@ export async function subscribeToPush(address: string): Promise<PushSubscription
   });
 
   const json = subscription.toJSON();
-  const response = await fetch('/api/v1/notifications/subscribe', {
+  const response = await fetch(`${getApiBaseUrl()}/v1/notifications/subscribe`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -69,7 +71,7 @@ export async function unsubscribeFromPush(address: string): Promise<void> {
   const subscription = await getExistingSubscription();
   if (!subscription) return;
 
-  await fetch('/api/v1/notifications/unsubscribe', {
+  await fetch(`${getApiBaseUrl()}/v1/notifications/unsubscribe`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ address, endpoint: subscription.endpoint }),

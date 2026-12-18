@@ -18,9 +18,9 @@ export function StellarExplorerLink({
   className = "",
   children,
 }: StellarExplorerLinkProps) {
-  const { networkId } = useNetwork();
+  const { network } = useNetwork();
   
-  const url = `https://stellar.expert/explorer/${networkId}/${type}/${id}`;
+  const url = `${network.explorerUrl}/${type}/${id}`;
   
   const displayText = children || (truncate ? shortenHash(id) : id);
 
