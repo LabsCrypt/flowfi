@@ -7,6 +7,7 @@ import {
   useEffect,
   useMemo,
   useReducer,
+  useRef,
 } from "react";
 import {
   SUPPORTED_WALLETS,
@@ -233,6 +234,7 @@ function removeStoredSession(): void {
 
 export function WalletProvider({ children }: { children: React.ReactNode }) {
   const [state, dispatch] = useReducer(walletReducer, INITIAL_STATE);
+  const connectAttemptRef = useRef(0);
 
   useEffect(() => {
     const existingSession = readStoredSession();
@@ -298,13 +300,16 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const connect = useCallback(async (walletId: WalletId) => {
+    const attempt = ++connectAttemptRef.current;
     dispatch({ type: "connect:start", walletId });
 
     try {
       const nextSession = await connectWallet(walletId);
+      if (attempt !== connectAttemptRef.current) return;
       dispatch({ type: "connect:success", session: nextSession });
       storeSession(nextSession);
     } catch (error) {
+      if (attempt !== connectAttemptRef.current) return;
       dispatch({
         type: "connect:error",
         message: toWalletErrorMessage(error),
@@ -314,6 +319,7 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const disconnect = useCallback(() => {
+    connectAttemptRef.current += 1;
     dispatch({ type: "disconnect" });
     removeStoredSession();
   }, []);
