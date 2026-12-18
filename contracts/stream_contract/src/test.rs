@@ -8573,3 +8573,236 @@ fn test_create_allowance_stream_rejects_zero_rate() {
         StreamError::InvalidRate
     );
 }
+
+// ─── #1970: top-ups rejected on allowance-based streams ────────────────────
+
+fn allowance_stream_fixture(env: &Env) -> (StreamContractClient<'_>, Address, Address, u64) {
+    let (token, _) = create_token(env);
+    let client = create_contract(env);
+    let sender = Address::generate(env);
+    let recipient = Address::generate(env);
+    mint(env, &token, &sender, 10_000);
+    token::Client::new(env, &token).approve(
+        &sender,
+        &client.address,
+        &10_000,
+        &(env.ledger().sequence() + 1_000),
+    );
+    let id = client.create_allowance_stream(&sender, &recipient, &token, &1_000);
+    (client, sender, token, id)
+}
+
+#[test]
+fn test_top_up_stream_rejects_allowance_based_stream() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, sender, token, id) = allowance_stream_fixture(&env);
+
+    let result = client.try_top_up_stream(&sender, &id, &500);
+    assert_eq!(result, Err(Ok(StreamError::TopUpUnsupported)));
+    // Nothing moved into escrow.
+    assert_eq!(token::Client::new(&env, &token).balance(&client.address), 0);
+}
+
+#[test]
+fn test_top_up_from_rejects_allowance_based_stream() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _sender, token, id) = allowance_stream_fixture(&env);
+    let funder = Address::generate(&env);
+    mint(&env, &token, &funder, 500);
+
+    let result = client.try_top_up_from(&funder, &id, &500);
+    assert_eq!(result, Err(Ok(StreamError::TopUpUnsupported)));
+    assert_eq!(token::Client::new(&env, &token).balance(&funder), 500);
+    assert_eq!(token::Client::new(&env, &token).balance(&client.address), 0);
+}
+
+// ─── #1971: fee is never stranded when every split truncates to zero ───────
+
+#[test]
+fn test_fee_awarded_to_first_split_when_all_shares_truncate_to_zero() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token, _) = create_token(&env);
+    let admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+    let first = Address::generate(&env);
+    let second = Address::generate(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+
+    let client = create_contract(&env);
+    client.initialize(&admin, &treasury, &0);
+
+    let mut splits = SorobanVec::new(&env);
+    splits.push_back(FeeRecipient {
+        recipient: first.clone(),
+        share_bps: 5_000,
+    });
+    splits.push_back(FeeRecipient {
+        recipient: second.clone(),
+        share_bps: 5_000,
+    });
+    client.configure_protocol_fees(&admin, &100, &splits, &true);
+
+    // 1% of 100 = 1 stroop; each 50% share of 1 truncates to 0.
+    mint(&env, &token, &sender, 100);
+    client.create_stream(&sender, &recipient, &token, &100, &10);
+
+    let token_client = token::Client::new(&env, &token);
+    assert_eq!(token_client.balance(&first), 1);
+    assert_eq!(token_client.balance(&second), 0);
+    // Only the 99-stroop net deposit remains in escrow.
+    assert_eq!(token_client.balance(&client.address), 99);
+}
+
+// ─── #1972: conditional-stream storage is persistent and pruned on close ───
+
+#[test]
+fn test_conditional_stream_aux_storage_is_persistent_and_pruned_on_close() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token, _) = create_token(&env);
+    let client = create_contract(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    mint(&env, &token, &sender, 1_000);
+
+    let milestones = vec![
+        &env,
+        ConditionalMilestone {
+            milestone_id: 1,
+            amount: 1_000,
+            condition: UnlockCondition::TimeOnly(100),
+            is_unlocked: false,
+        },
+    ];
+    let id = client.create_conditional_stream(&sender, &recipient, &token, &1_000, &milestones);
+
+    env.as_contract(&client.address, || {
+        let instance = env.storage().instance();
+        let persistent = env.storage().persistent();
+        assert!(!instance.has(&types::DataKey::ConditionalMilestones(id)));
+        assert!(!instance.has(&types::DataKey::AttestedIds(id)));
+        assert!(persistent.has(&types::DataKey::ConditionalMilestones(id)));
+        assert!(persistent.has(&types::DataKey::AttestedIds(id)));
+    });
+
+    advance(&env, 100);
+    client.verify_and_unlock_milestone(&recipient, &id, &1);
+    assert_eq!(client.withdraw(&recipient, &id), 1_000);
+    assert!(client.is_stream_completed(&id));
+
+    client.close_stream(&sender, &id);
+
+    env.as_contract(&client.address, || {
+        let persistent = env.storage().persistent();
+        assert!(!persistent.has(&types::DataKey::Stream(id)));
+        assert!(!persistent.has(&types::DataKey::ConditionalMilestones(id)));
+        assert!(!persistent.has(&types::DataKey::AttestedIds(id)));
+    });
+}
+
+#[test]
+fn test_close_stream_prunes_position_metadata() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token, _) = create_token(&env);
+    let client = create_contract(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    mint(&env, &token, &sender, 1_000);
+
+    let id = client.create_stream(&sender, &recipient, &token, &1_000, &1_000);
+    client.mint_stream_position(&id, &sender, &recipient, &token, &1, &0, &1_000, &false);
+
+    advance(&env, 1_000);
+    client.withdraw(&recipient, &id);
+    client.close_stream(&sender, &id);
+
+    env.as_contract(&client.address, || {
+        let persistent = env.storage().persistent();
+        assert!(!persistent.has(&types::DataKey::StreamPosition(id, PositionRole::Sender)));
+        assert!(!persistent.has(&types::DataKey::StreamPosition(id, PositionRole::Recipient)));
+    });
+}
+
+// ─── #1973: checked arithmetic in schedule validation ──────────────────────
+
+#[test]
+fn test_create_stream_with_cliff_overflow_returns_arithmetic_overflow() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token, _) = create_token(&env);
+    let client = create_contract(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    mint(&env, &token, &sender, 1_000);
+    advance(&env, 1);
+
+    let result = client.try_create_stream_with_cliff(
+        &sender,
+        &recipient,
+        &token,
+        &1_000,
+        &u64::MAX,
+        &u64::MAX,
+    );
+    assert_eq!(result, Err(Ok(StreamError::ArithmeticOverflow)));
+}
+
+#[test]
+fn test_step_schedule_sum_overflow_returns_arithmetic_overflow() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token, _) = create_token(&env);
+    let client = create_contract(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    mint(&env, &token, &sender, 1_000);
+
+    let steps = vec![
+        &env,
+        VestingStep {
+            unlock_time: 100,
+            unlock_amount: i128::MAX,
+        },
+        VestingStep {
+            unlock_time: 200,
+            unlock_amount: 1,
+        },
+    ];
+    let result = client.try_create_step_vesting_stream(&sender, &recipient, &token, &1_000, &steps);
+    assert_eq!(result, Err(Ok(StreamError::ArithmeticOverflow)));
+}
+
+#[test]
+fn test_conditional_milestone_sum_overflow_returns_arithmetic_overflow() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token, _) = create_token(&env);
+    let client = create_contract(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    mint(&env, &token, &sender, 1_000);
+
+    let milestones = vec![
+        &env,
+        ConditionalMilestone {
+            milestone_id: 1,
+            amount: i128::MAX,
+            condition: UnlockCondition::TimeOnly(100),
+            is_unlocked: false,
+        },
+        ConditionalMilestone {
+            milestone_id: 2,
+            amount: 1,
+            condition: UnlockCondition::TimeOnly(200),
+            is_unlocked: false,
+        },
+    ];
+    let result =
+        client.try_create_conditional_stream(&sender, &recipient, &token, &1_000, &milestones);
+    assert_eq!(result, Err(Ok(StreamError::ArithmeticOverflow)));
+}
