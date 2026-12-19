@@ -1,5 +1,5 @@
 import { createRateLimiter, rateLimitHandler } from './rate-limiter.middleware.js';
-import type { Request, Response, NextFunction } from 'express';
+import type { Request } from 'express';
 
 /**
  * Rate limiter for admin endpoints

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useCallback, useRef } from "react";
+import React, { useState, useEffect, useCallback, useId, useRef } from "react";
 import { useRouter } from "next/navigation";
 import { useStreamEvents } from "@/hooks/useStreamEvents";
 import { formatAmount, getDefaultTokenDecimals } from "@/utils/amount";
@@ -45,6 +45,8 @@ export const NotificationDropdown: React.FC<NotificationDropdownProps> = ({ publ
     const [notifications, setNotifications] = useState<NotificationItem[]>([]);
     const [unreadCount, setUnreadCount] = useState(0);
     const containerRef = useRef<HTMLDivElement>(null);
+    const triggerRef = useRef<HTMLButtonElement>(null);
+    const panelId = useId();
     const isOpenRef = useRef(isOpen);
     // Events already turned into notifications. The stream hook keeps the same
     // event objects as it prepends new ones, so identity tells new from seen.
@@ -142,6 +144,12 @@ export const NotificationDropdown: React.FC<NotificationDropdownProps> = ({ publ
         });
     }, [streamEvents, formatEventMessage]);
 
+    /** Close the panel and put focus back on the bell that opened it. */
+    const closeAndRestoreFocus = useCallback(() => {
+        setIsOpen(false);
+        triggerRef.current?.focus();
+    }, []);
+
     useEffect(() => {
         const handleClickOutside = (event: MouseEvent) => {
             if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
@@ -151,7 +159,10 @@ export const NotificationDropdown: React.FC<NotificationDropdownProps> = ({ publ
 
         const handleKeyDown = (event: KeyboardEvent) => {
             if (event.key === "Escape") {
-                setIsOpen(false);
+                // Keyboard dismissal returns focus to the bell (#1636), so the
+                // user is not left on a control that just disappeared.
+                event.preventDefault();
+                closeAndRestoreFocus();
                 return;
             }
 
@@ -187,7 +198,7 @@ export const NotificationDropdown: React.FC<NotificationDropdownProps> = ({ publ
             document.removeEventListener("mousedown", handleClickOutside);
             document.removeEventListener("keydown", handleKeyDown);
         };
-    }, [isOpen]);
+    }, [isOpen, closeAndRestoreFocus]);
 
     const handleDropdownOpen = useCallback(() => {
         // Read the toggled state from the ref instead of the render closure:
@@ -205,18 +216,23 @@ export const NotificationDropdown: React.FC<NotificationDropdownProps> = ({ publ
 
     return (
         <div className="relative" ref={containerRef}>
-<span
-    aria-live="polite"
-    aria-busy="false"
-    className="sr-only"
->
-    {unreadCount} new notifications
-</span>
+            {/* Announces new arrivals; empty (and so silent) when there are none,
+                rather than reading out "0 new notifications" on every open. */}
+            <span role="status" aria-live="polite" aria-atomic="true" className="sr-only" data-testid="notifications-live-region">
+                {unreadCount > 0
+                    ? `${unreadCount} new notification${unreadCount === 1 ? "" : "s"}`
+                    : ""}
+            </span>
             <button
+                ref={triggerRef}
+                type="button"
                 onClick={handleDropdownOpen}
                 aria-label={`Notifications${unreadCount > 0 ? `, ${unreadCount} unread` : ""}`}
                 aria-expanded={isOpen}
+                // The panel is a dialog (a heading, a list and actions), not a
+                // menu of menuitems, so the popup type says "dialog".
                 aria-haspopup="dialog"
+                aria-controls={isOpen ? panelId : undefined}
                 className="relative p-2 text-slate-400 hover:text-accent transition-colors"
                 disabled={!connected}
             >
@@ -242,6 +258,7 @@ export const NotificationDropdown: React.FC<NotificationDropdownProps> = ({ publ
 
             {isOpen && (
                 <div
+                    id={panelId}
                     role="dialog"
                     aria-label="Notifications"
                     className="absolute right-0 mt-2 w-80 bg-background/95 backdrop-blur-md border border-glass-border rounded-2xl shadow-2xl z-[100] overflow-hidden animate-in fade-in slide-in-from-top-2"
@@ -253,7 +270,8 @@ export const NotificationDropdown: React.FC<NotificationDropdownProps> = ({ publ
                             {!connected && <span className="text-xs text-red-400">Reconnecting...</span>}
 
                             <button
-                                onClick={() => setIsOpen(false)}
+                                type="button"
+                                onClick={closeAndRestoreFocus}
                                 aria-label="Close notifications"
                                 className="text-slate-400 hover:text-white"
                             >

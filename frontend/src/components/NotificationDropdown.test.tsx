@@ -210,11 +210,9 @@ describe('NotificationDropdown malformed SSE amounts', () => {
 
         await openDropdown();
 
-        expect(
-            await screen.findByText('You received 0 USDC from stream #5'),
-        ).toBeInTheDocument();
-        // One rendered message per buffered event, none of them dropped by a throw.
-        expect(screen.getAllByText('You received 0 USDC from stream #5')).toHaveLength(3);
+        // One rendered message per buffered event, none of them dropped by a
+        // throw. (findByText would itself throw on the three expected matches.)
+        expect(await screen.findAllByText('You received 0 USDC from stream #5')).toHaveLength(3);
     });
 
     it('formats integer amounts with the token default decimals', async () => {
@@ -243,5 +241,115 @@ describe('NotificationDropdown malformed SSE amounts', () => {
 
         expect(screen.queryByRole('dialog', { name: 'Notifications' })).not.toBeInTheDocument();
         expect(bell()).toHaveAccessibleName('Notifications');
+    });
+});
+
+describe('NotificationDropdown keyboard and screen reader support (#1636)', () => {
+    const bell = () => screen.getByRole('button', { name: /^notifications/i });
+
+    beforeEach(() => {
+        vi.clearAllMocks();
+        mockStream();
+    });
+
+    it('reports aria-expanded accurately as it opens and closes', async () => {
+        const user = userEvent.setup();
+        render(<NotificationDropdown publicKey={PUBLIC_KEY} />);
+
+        expect(bell()).toHaveAttribute('aria-expanded', 'false');
+        expect(bell()).toHaveAttribute('aria-haspopup', 'dialog');
+        expect(bell()).not.toHaveAttribute('aria-controls');
+
+        await user.click(bell());
+        expect(bell()).toHaveAttribute('aria-expanded', 'true');
+
+        await user.click(bell());
+        expect(bell()).toHaveAttribute('aria-expanded', 'false');
+        expect(screen.queryByRole('dialog', { name: 'Notifications' })).not.toBeInTheDocument();
+    });
+
+    it('points aria-controls at the open panel', async () => {
+        render(<NotificationDropdown publicKey={PUBLIC_KEY} />);
+
+        const panel = await openDropdown();
+
+        expect(panel.id).not.toBe('');
+        expect(bell()).toHaveAttribute('aria-controls', panel.id);
+    });
+
+    it('closes on Escape and returns focus to the bell', async () => {
+        const user = userEvent.setup();
+        render(<NotificationDropdown publicKey={PUBLIC_KEY} />);
+
+        await openDropdown();
+        // Move focus into the panel, as a keyboard user would.
+        screen.getByRole('button', { name: 'Close notifications' }).focus();
+        await user.keyboard('{Escape}');
+
+        expect(screen.queryByRole('dialog', { name: 'Notifications' })).not.toBeInTheDocument();
+        expect(bell()).toHaveAttribute('aria-expanded', 'false');
+        expect(bell()).toHaveFocus();
+    });
+
+    it('opens from the keyboard and closes again with Escape', async () => {
+        const user = userEvent.setup();
+        render(<NotificationDropdown publicKey={PUBLIC_KEY} />);
+
+        bell().focus();
+        await user.keyboard('{Enter}');
+        expect(screen.getByRole('dialog', { name: 'Notifications' })).toBeInTheDocument();
+
+        await user.keyboard('{Escape}');
+        expect(screen.queryByRole('dialog', { name: 'Notifications' })).not.toBeInTheDocument();
+        expect(bell()).toHaveFocus();
+
+        // Reopening works, and aria-expanded follows.
+        await user.keyboard(' ');
+        expect(bell()).toHaveAttribute('aria-expanded', 'true');
+    });
+
+    it('returns focus to the bell when the close button is used', async () => {
+        const user = userEvent.setup();
+        render(<NotificationDropdown publicKey={PUBLIC_KEY} />);
+
+        await openDropdown();
+        await user.click(screen.getByRole('button', { name: 'Close notifications' }));
+
+        expect(bell()).toHaveFocus();
+        expect(bell()).toHaveAttribute('aria-expanded', 'false');
+    });
+
+    it('ignores Escape while closed', async () => {
+        const user = userEvent.setup();
+        render(
+            <>
+                <input aria-label="elsewhere" />
+                <NotificationDropdown publicKey={PUBLIC_KEY} />
+            </>,
+        );
+
+        screen.getByLabelText('elsewhere').focus();
+        await user.keyboard('{Escape}');
+
+        expect(screen.getByLabelText('elsewhere')).toHaveFocus();
+    });
+
+    it('announces new notifications politely and stays silent when there are none', async () => {
+        const events = [
+            { type: 'created', data: { streamId: 1 }, timestamp: 1_700_000_000_001 },
+            { type: 'created', data: { streamId: 2 }, timestamp: 1_700_000_000_002 },
+        ];
+        mockStream({ events });
+        render(<NotificationDropdown publicKey={PUBLIC_KEY} />);
+        await act(async () => {});
+
+        const live = screen.getByTestId('notifications-live-region');
+        expect(live).toHaveAttribute('aria-live', 'polite');
+        expect(live).toHaveAttribute('role', 'status');
+        expect(live).toHaveTextContent('2 new notifications');
+
+        // Opening marks them read; the region empties rather than saying "0".
+        await openDropdown();
+        expect(live).toHaveTextContent(/^$/);
     });
 });
