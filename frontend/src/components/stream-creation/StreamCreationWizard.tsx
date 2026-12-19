@@ -19,7 +19,7 @@ import {
   useStreamForm,
   type StreamFormData,
 } from "@/hooks/useStreamForm";
-import { validateAmount } from "@/lib/stream-validation";
+import { isSelfRecipient, validateAmount } from "@/lib/stream-validation";
 
 // Re-export StreamFormData so existing imports keep working
 export type { StreamFormData };
@@ -95,7 +95,11 @@ export const StreamCreationWizard: React.FC<StreamCreationWizardProps> = ({
     formData.token,
   );
   const amountValid = amountError === null;
-  const canSubmit = !isSubmitting && amountValid;
+  // A stream to the connected wallet itself is never valid: block every step
+  // that would submit it (#1632).
+  const selfRecipient = isSelfRecipient(formData.recipient, walletPublicKey);
+  const nextBlocked = currentStep === 2 && selfRecipient;
+  const canSubmit = !isSubmitting && amountValid && !selfRecipient;
 
   const handleApplyTemplate = (templateId: string) => {
     const msg = applyTemplateHook(templateId);
@@ -262,6 +266,7 @@ export const StreamCreationWizard: React.FC<StreamCreationWizardProps> = ({
             value={formData.recipient}
             onChange={(value) => updateFormData({ recipient: value })}
             error={errors.recipient}
+            senderAddress={walletPublicKey}
           />
         );
       case 3:
@@ -470,7 +475,7 @@ export const StreamCreationWizard: React.FC<StreamCreationWizardProps> = ({
                   Cancel
                 </Button>
                 {currentStep < STEPS.length ? (
-                  <Button onClick={handleNext}>
+                  <Button onClick={handleNext} disabled={nextBlocked}>
                     Next
                     <svg className="w-4 h-4 ml-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                       <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" />

@@ -84,16 +84,41 @@ export interface ValidationOptions {
   step?: number;
   /** Display-formatted wallet balance for the selected token (e.g. "1000.5") */
   walletBalance?: string | null;
+  /** The connected wallet's public key: a stream may not pay its own sender. */
+  senderAddress?: string | null;
 }
 
 // ─── Individual field validators ──────────────────────────────────────────────
 
+export const SELF_RECIPIENT_ERROR =
+  "Recipient address cannot be the same as your connected sender wallet";
+
+/**
+ * True when `recipient` is the connected sender's own address. Compared after
+ * trimming and case-insensitively, so a pasted key with stray whitespace or
+ * the wrong case is still caught (#1632).
+ */
+export function isSelfRecipient(
+  recipient: string,
+  senderAddress?: string | null,
+): boolean {
+  const sender = senderAddress?.trim();
+  if (!sender) return false;
+  return recipient.trim().toUpperCase() === sender.toUpperCase();
+}
+
 export function validateRecipient(
   recipient: string,
+  senderAddress?: string | null,
 ): string | null {
   const trimmed = recipient.trim();
   if (!trimmed) {
     return "Recipient address is required";
+  }
+  // Checked before the format so a lower-cased copy of the sender's own key
+  // reports the actual problem rather than "invalid key".
+  if (isSelfRecipient(trimmed, senderAddress)) {
+    return SELF_RECIPIENT_ERROR;
   }
   if (!isValidStellarPublicKey(trimmed)) {
     return "Invalid Stellar public key (must start with 'G' and be 56 characters)";
@@ -170,7 +195,7 @@ export function validateStreamForm(
   data: StreamFormData,
   options: ValidationOptions = {},
 ): StreamFormErrors {
-  const { step, walletBalance } = options;
+  const { step, walletBalance, senderAddress } = options;
   const errors: StreamFormErrors = {};
 
   const shouldValidate = (
@@ -180,7 +205,7 @@ export function validateStreamForm(
   // Step 1 = Template selection — no field validation required
   // Step 2 = Recipient
   if (shouldValidate(2)) {
-    const recipientError = validateRecipient(data.recipient);
+    const recipientError = validateRecipient(data.recipient, senderAddress);
     if (recipientError) errors.recipient = recipientError;
   }
 

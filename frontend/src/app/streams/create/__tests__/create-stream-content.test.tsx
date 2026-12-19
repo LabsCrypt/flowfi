@@ -329,7 +329,8 @@ describe("CreateStreamContent recipient validation (issue #1205)", () => {
     mockUseWallet.mockReturnValue({
       status: "connected",
       session: {
-        publicKey: "GAV4A377RAEV6YVAWZVHXF4VZD5ZBXGIKEMNHV5YIMV5LIKSNQVYUBR7",
+        // Not the recipient used below: a stream to oneself is rejected (#1632).
+        publicKey: "GDVEU3DD4KOFECV66VIHWEZOYX4ZKR3WV27L464SIIPOU2IUI3JCZA57",
       },
     });
   });

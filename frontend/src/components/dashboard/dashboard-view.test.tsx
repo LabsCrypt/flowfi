@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import React from "react";
 
@@ -153,7 +153,7 @@ function makeStream(
   };
 }
 
-function renderDashboard(streams: Stream[]) {
+function renderDashboard(streams: Stream[], incomingStreams: Stream[] = []) {
   const queryClient = new QueryClient({
     defaultOptions: {
       queries: { staleTime: 10_000, refetchOnWindowFocus: false, retry: 1 },
@@ -166,7 +166,7 @@ function renderDashboard(streams: Stream[]) {
     activeStreamsCount: streams.length,
     recentActivity: [],
     outgoingStreams: streams,
-    incomingStreams: [],
+    incomingStreams,
   };
   queryClient.setQueryData(dashboardQueryKey(PUBLIC_KEY), snapshot);
 
@@ -239,5 +239,52 @@ describe("DashboardView stream Details link", () => {
     for (const link of screen.getAllByRole("link", { name: "Details" })) {
       expect(link.getAttribute("href")).not.toMatch(/^\/app\//);
     }
+  });
+});
+
+describe("DashboardView paused count badge (#1638)", () => {
+  const paused = (id: string): Stream => ({ ...makeStream(id, 100, 0), status: "Paused" });
+  const sidebar = () => screen.getByRole("navigation", { name: "Sidebar" });
+  const pausedTab = () =>
+    within(sidebar())
+      .getAllByRole("button")
+      .find((button) => button.textContent?.startsWith("Paused"))!;
+
+  it("is hidden when no stream is paused", () => {
+    renderDashboard([makeStream("stream-1", 100, 0)]);
+
+    expect(screen.queryByTestId("paused-count-badge")).not.toBeInTheDocument();
+    expect(pausedTab()).toHaveAccessibleName("Paused");
+  });
+
+  it("shows the exact number of paused streams across both directions", () => {
+    renderDashboard(
+      [paused("stream-1"), makeStream("stream-2", 100, 0), paused("stream-3")],
+      [paused("stream-4"), makeStream("stream-5", 100, 0)],
+    );
+
+    const badge = screen.getByTestId("paused-count-badge");
+    expect(badge).toHaveTextContent(/^3 streams$/);
+    expect(badge).toHaveClass("sidebar-badge");
+    expect(pausedTab()).toContainElement(badge);
+    expect(pausedTab()).toHaveAccessibleName("Paused 3 streams");
+  });
+
+  it("uses the singular for one paused stream", () => {
+    renderDashboard([paused("stream-1")]);
+
+    expect(pausedTab()).toHaveAccessibleName("Paused 1 stream");
+  });
+
+  it("counts a stream that appears in both directions once", () => {
+    renderDashboard([paused("stream-1")], [paused("stream-1")]);
+
+    expect(screen.getByTestId("paused-count-badge")).toHaveTextContent(/^1 stream$/);
+  });
+
+  it("only badges the Paused tab", () => {
+    renderDashboard([paused("stream-1")]);
+
+    expect(within(sidebar()).getAllByTestId("paused-count-badge")).toHaveLength(1);
   });
 });
