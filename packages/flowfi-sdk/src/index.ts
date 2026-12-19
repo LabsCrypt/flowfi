@@ -23,6 +23,7 @@ export {
   buildContractCallXdr,
   buildCreateStreamXdr,
   buildWithdrawXdr,
+  buildBatchWithdrawXdr,
   buildTopUpXdr,
   buildCancelXdr,
   buildCloseXdr,
@@ -31,6 +32,7 @@ export {
   validateStreamParams,
   StreamTransactionBuilder,
   DEFAULT_FEE_BUFFER_MULTIPLIER,
+  MAX_BATCH_WITHDRAW,
 } from './builder.js';
 export {
   CONTRACT_ERRORS,

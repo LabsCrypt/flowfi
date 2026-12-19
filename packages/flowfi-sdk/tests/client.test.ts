@@ -257,12 +257,12 @@ describe('FlowFiClient', () => {
     ).rejects.toThrow();
   });
 
-  it('batchWithdraw signs once per stream', async () => {
+  it('batchWithdraw submits a single atomic batch_withdraw transaction', async () => {
     const client = new FlowFiClient(CONFIG, { rpcClient });
     const signer = new CustomSigner('GRECIP', async (x) => `signed:${x}`);
     const out = await client.batchWithdraw([1n, 2n], signer);
     expect(out).toHaveLength(2);
-    expect(rpcClient.sent).toHaveLength(2);
+    expect(rpcClient.sent).toHaveLength(1);
   });
 
   it('topUp / cancel / close submit signed envelopes', async () => {
