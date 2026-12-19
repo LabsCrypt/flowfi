@@ -46,12 +46,21 @@ export class CustomSigner implements Signer {
  */
 export class KeypairSigner implements Signer {
   private secret: string;
+  private defaultNetworkPassphrase: string | undefined;
 
-  constructor(secret: string) {
+  /**
+   * @param secret The Stellar secret key (`S...`).
+   * @param networkPassphrase The network to sign for when `signTransaction` is
+   *   called without one, e.g. `Networks.PUBLIC`. There is no built-in default:
+   *   a signature is only valid for one network, so signing for the wrong one
+   *   would produce a transaction that the intended network rejects.
+   */
+  constructor(secret: string, networkPassphrase?: string) {
     if (!secret.startsWith('S')) {
       throw new Error('KeypairSigner expects a Stellar secret key starting with "S"');
     }
     this.secret = secret;
+    this.defaultNetworkPassphrase = networkPassphrase;
   }
 
   async getPublicKey(): Promise<string> {
@@ -61,8 +70,13 @@ export class KeypairSigner implements Signer {
 
   async signTransaction(envelopeXdr: string, opts?: { networkPassphrase?: string }): Promise<string> {
     const { Keypair, TransactionBuilder } = await import('@stellar/stellar-sdk');
-    const networkPassphrase =
-      opts?.networkPassphrase ?? 'Test SDF Network ; September 2015';
+    const networkPassphrase = opts?.networkPassphrase ?? this.defaultNetworkPassphrase;
+    if (!networkPassphrase) {
+      throw new Error(
+        'KeypairSigner: networkPassphrase is required. Pass it to signTransaction(xdr, { networkPassphrase }) ' +
+          'or to the constructor (new KeypairSigner(secret, networkPassphrase)).',
+      );
+    }
     const keypair = Keypair.fromSecret(this.secret);
     const tx = TransactionBuilder.fromXDR(envelopeXdr, networkPassphrase);
     if (typeof tx !== 'object' || tx === null || !('sign' in tx)) {
@@ -71,6 +85,15 @@ export class KeypairSigner implements Signer {
     (tx as { sign: (kp: unknown) => void }).sign(keypair);
     return (tx as { toXDR: () => string }).toXDR();
   }
+}
+
+/** Freighter's `error` may be a string or an `{ message }` object, depending on the version. */
+function describeFreighterError(error: unknown): string {
+  if (typeof error === 'string') return error;
+  if (error && typeof error === 'object' && 'message' in error) {
+    return String((error as { message: unknown }).message);
+  }
+  return JSON.stringify(error);
 }
 
 /**
@@ -82,7 +105,11 @@ export class KeypairSigner implements Signer {
 export class FreighterSigner implements Signer {
   async getPublicKey(): Promise<string> {
     const freighter = await import('@stellar/freighter-api');
-    const { address } = await freighter.requestAccess();
+    const { address, error } = await freighter.requestAccess();
+    if (error) {
+      // Freighter reports a denied request, a locked wallet and similar here.
+      throw new Error(`FreighterSigner: requestAccess failed: ${describeFreighterError(error)}`);
+    }
     if (!address) {
       throw new Error('FreighterSigner: no address returned — is Freighter installed and unlocked?');
     }

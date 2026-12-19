@@ -61,6 +61,8 @@ export const CONTRACT_ERRORS: Record<number, ContractErrorDefinition> = {
   46: { code: 46, name: 'InvalidFeeSplit', message: 'The sum of recipient shares in a fee split does not equal 10_000 bps.' },
   47: { code: 47, name: 'DeadlineExpired', message: 'The deadline has expired for a cross-asset withdrawal.' },
   48: { code: 48, name: 'InsufficientOutput', message: 'The DEX swap returned less than the caller\'s minimum output amount.' },
+  49: { code: 49, name: 'PositionNotFound', message: 'No position metadata exists for the requested stream and role.' },
+  50: { code: 50, name: 'ArbiterLocked', message: 'The arbiter cannot be changed while a dispute is open, and a stream with an arbiter can only be ended by the arbiter through `resolve_dispute`.' },
 };
 
 /**

@@ -38,17 +38,30 @@ export const DEFAULT_FEE_BUFFER_MULTIPLIER = 1.25;
 /** Minimum base fee in stroops used when simulation gives no fee hint. */
 export const FALLBACK_BASE_FEE_STROOPS = 100;
 
+const BPS_DENOMINATOR = 10_000n;
+
 /**
  * Apply a multiplicative safety buffer to a simulated resource fee.
  *
- * Always rounds up so the padded fee is never below the simulation minimum.
+ * The multiplier is taken to basis points (1.25 → 12_500 bps, to the nearest
+ * 0.0001) and the fee is scaled with exact `bigint` arithmetic, so a fee above
+ * `Number.MAX_SAFE_INTEGER` keeps every digit. Always rounds up so the padded
+ * fee is never below the simulation minimum.
+ *
+ * @throws if `multiplier` is not a finite number >= 1 (`NaN` and `Infinity`
+ * included), or if `minResourceFee` is negative.
  */
 export function applyFeeBuffer(minResourceFee: bigint, multiplier = DEFAULT_FEE_BUFFER_MULTIPLIER): string {
-  if (multiplier < 1) {
-    throw new Error('applyFeeBuffer: multiplier must be >= 1');
+  if (typeof multiplier !== 'number' || !Number.isFinite(multiplier) || multiplier < 1) {
+    throw new Error(`applyFeeBuffer: multiplier must be a finite number >= 1, got ${String(multiplier)}`);
   }
-  const scaled = Number(minResourceFee) * multiplier;
-  return BigInt(Math.ceil(scaled)).toString();
+  if (minResourceFee < 0n) {
+    throw new Error(`applyFeeBuffer: minResourceFee must not be negative, got ${minResourceFee}`);
+  }
+  const bps = BigInt(Math.round(multiplier * Number(BPS_DENOMINATOR)));
+  const scaled = minResourceFee * bps;
+  // Ceiling division: round any remainder up.
+  return ((scaled + BPS_DENOMINATOR - 1n) / BPS_DENOMINATOR).toString();
 }
 
 /**
@@ -309,7 +322,8 @@ export async function simulateAndAssemble(args: {
     simulateTransaction(tx: unknown): Promise<unknown>;
   };
 }): Promise<{ assembledXdr: string; resourceFee: string }> {
-  const { TransactionBuilder, rpc } = await import('@stellar/stellar-sdk');
+  const stellar = await import('@stellar/stellar-sdk');
+  const { TransactionBuilder, rpc } = stellar;
   const multiplier = args.feeBufferMultiplier ?? DEFAULT_FEE_BUFFER_MULTIPLIER;
 
   const tx = TransactionBuilder.fromXDR(args.unsignedXdr, args.networkPassphrase);
@@ -325,24 +339,32 @@ export async function simulateAndAssemble(args: {
     throw new Error(`simulateAndAssemble: simulation failed: ${JSON.stringify(simulation.error)}`);
   }
 
-  // `assembleTransaction` merges simulation side-effects (footprint, auth) into
-  // a new transaction object. Fall back to the original tx when the SDK/server
-  // mock does not return one (unit tests).
-  let assembled: unknown = tx;
-  try {
-    const { rpc: rpcNs } = await import('@stellar/stellar-sdk');
-    const assemble = (rpcNs as unknown as { assembleTransaction?: (t: unknown, s: unknown) => Promise<unknown> }).assembleTransaction;
-    if (typeof assemble === 'function' && simulation) {
-      assembled = await assemble(tx, simulation);
-    }
-    if (simulation.assembledTx) assembled = simulation.assembledTx;
-  } catch {
-    // Keep the original tx when assembly helpers are unavailable (mocks).
-  }
-
   const minFee = BigInt(simulation.minResourceFee ?? FALLBACK_BASE_FEE_STROOPS);
   const resourceFee = applyFeeBuffer(minFee, multiplier);
-  const assembledXdr = (assembled as { toXDR: () => string }).toXDR?.() ?? args.unsignedXdr;
+
+  // A pre-assembled transaction supplied by the RPC client (test doubles) is
+  // used as given.
+  if (simulation.assembledTx) {
+    const assembledXdr = (simulation.assembledTx as { toXDR?: () => string }).toXDR?.() ?? args.unsignedXdr;
+    return { assembledXdr, resourceFee };
+  }
+
+  // `assembleTransaction` merges the simulation's footprint and auth into a
+  // TransactionBuilder whose Soroban data carries the simulated resource fee.
+  // Swap in the buffered fee before building: `build()` then charges the
+  // classic fee plus the buffered resource fee, so the envelope the caller
+  // signs carries the same `resourceFee` this function returns.
+  const builder = rpc.assembleTransaction(
+    tx as Parameters<typeof rpc.assembleTransaction>[0],
+    simulation as Parameters<typeof rpc.assembleTransaction>[1],
+  );
+  const parsed = rpc.parseRawSimulation(simulation as Parameters<typeof rpc.parseRawSimulation>[0]);
+  if (rpc.Api.isSimulationSuccess(parsed)) {
+    builder.setSorobanData(
+      new stellar.SorobanDataBuilder(parsed.transactionData.build()).setResourceFee(BigInt(resourceFee)).build(),
+    );
+  }
+  const assembledXdr = builder.build().toXDR();
 
   return { assembledXdr, resourceFee };
 }
