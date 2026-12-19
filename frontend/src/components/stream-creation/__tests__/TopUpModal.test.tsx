@@ -149,4 +149,93 @@ describe("TopUpModal", () => {
       });
     });
   });
+
+  describe("runway presets (#1635)", () => {
+    // 0.0001157 tokens/s is 9.99648 tokens a day.
+    const rateProps = {
+      ...baseProps,
+      ratePerSecond: 0.0001157,
+      withdrawn: 100,
+      lastUpdateTime: Date.UTC(2027, 0, 1) / 1000,
+    };
+
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date(Date.UTC(2027, 0, 2)));
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it.each([
+      [7, "69.97536"],
+      [30, "299.8944"],
+      [90, "899.6832"],
+    ])("+%d Days fills the exact deposit for that runway", (days, expected) => {
+      render(<TopUpModal {...rateProps} />);
+
+      fireEvent.click(screen.getByRole("button", { name: new RegExp(`extend by ${days} days`, "i") }));
+
+      expect(getAmountInput().value).toBe(expected);
+      expect(screen.getByRole("button", { name: new RegExp(`extend by ${days} days`, "i") })).toHaveAttribute(
+        "aria-pressed",
+        "true",
+      );
+      expect(screen.getByText(`${days} days`)).toBeInTheDocument();
+    });
+
+    it("labels each preset with its amount for screen readers", () => {
+      render(<TopUpModal {...rateProps} />);
+
+      expect(screen.getByRole("button", { name: "Extend by 30 days (299.8944 USDC)" })).toHaveTextContent(
+        "+30 Days",
+      );
+    });
+
+    it("submits the preset amount", async () => {
+      render(<TopUpModal {...rateProps} />);
+
+      fireEvent.click(screen.getByRole("button", { name: /extend by 7 days/i }));
+      fireEvent.click(getConfirmButton());
+
+      await waitFor(() => expect(baseProps.onConfirm).toHaveBeenCalledWith("stream-42", "69.97536"));
+    });
+
+    it("shows the projected end date for an entered amount", () => {
+      render(<TopUpModal {...rateProps} />);
+      // 400 left (500 - 100) at 0.0001157/s from Jan 1 00:00 lasts 3,457,216s;
+      // the 30-day preset adds 2,592,000s: Mar 12, 2027, 00:20:16 UTC.
+      fireEvent.click(screen.getByRole("button", { name: /extend by 30 days/i }));
+
+      expect(screen.getByTestId("topup-projected-end")).toHaveTextContent(
+        "Projected end date: Mar 12, 2027, 00:20 UTC",
+      );
+    });
+
+    it("also projects a typed amount, and hides the date when it is cleared", () => {
+      render(<TopUpModal {...rateProps} />);
+
+      fireEvent.change(getAmountInput(), { target: { value: "10" } });
+      expect(screen.getByTestId("topup-projected-end")).toBeInTheDocument();
+
+      fireEvent.change(getAmountInput(), { target: { value: "" } });
+      expect(screen.queryByTestId("topup-projected-end")).not.toBeInTheDocument();
+    });
+
+    it("explains instead of projecting a date for a paused stream", () => {
+      render(<TopUpModal {...rateProps} isPaused />);
+
+      fireEvent.click(screen.getByRole("button", { name: /extend by 7 days/i }));
+
+      expect(screen.queryByTestId("topup-projected-end")).not.toBeInTheDocument();
+      expect(screen.getByText(/end date is set when the stream resumes/i)).toBeInTheDocument();
+    });
+
+    it("offers no presets without a known rate", () => {
+      render(<TopUpModal {...baseProps} />);
+
+      expect(screen.queryByRole("group", { name: /extend runway by/i })).not.toBeInTheDocument();
+    });
+  });
 });
