@@ -7,6 +7,25 @@ import type { Prisma } from "../../generated/prisma/index.js";
 import type { GraphQLContext } from "../context.js";
 import type { TokenMetadata } from "../dataloaders/index.js";
 import { claimableAmountService } from "../../services/claimable.service.js";
+import { MAX_USER_STREAMS } from "../../lib/query-limits.js";
+
+/** Page size of `streams` when `first` is omitted. */
+export const DEFAULT_STREAMS_PAGE_SIZE = 20;
+/** Largest page `streams(first:)` returns; larger values are clamped to it (#1852). */
+export const MAX_STREAMS_PAGE_SIZE = 100;
+
+/**
+ * The page size for a `streams(first:)` argument: the default when omitted,
+ * clamped to `MAX_STREAMS_PAGE_SIZE` when larger. A negative value is an error:
+ * Prisma reads a negative `take` as "from the end", which would page backwards.
+ */
+export function resolvePageSize(first: number | null | undefined): number {
+  if (first === null || first === undefined) return DEFAULT_STREAMS_PAGE_SIZE;
+  if (!Number.isInteger(first) || first < 0) {
+    throw new Error(`Invalid 'first': must be an integer from 0 to ${MAX_STREAMS_PAGE_SIZE}.`);
+  }
+  return Math.min(first, MAX_STREAMS_PAGE_SIZE);
+}
 
 export interface StreamFilterInput {
   status?: string | null;
@@ -62,7 +81,7 @@ export async function resolveStreams(
   ctx: GraphQLContext,
   args: StreamsQueryArgs,
 ): Promise<StreamConnection> {
-  const take = args.first ?? 20;
+  const take = resolvePageSize(args.first);
   const after = parseCursor(args.after);
   const filter = args.filter ?? {};
 
@@ -119,7 +138,24 @@ export interface AccountOverview {
   totalWithdrawn: string;
   totalClaimable: string;
   activeStreams: number;
+  /** True when either direction reached `MAX_USER_STREAMS` and was cut off. */
+  truncated: boolean;
 }
+
+const OVERVIEW_SELECT = {
+  streamId: true,
+  recipient: true,
+  tokenAddress: true,
+  depositedAmount: true,
+  withdrawnAmount: true,
+  ratePerSecond: true,
+  startTime: true,
+  lastUpdateTime: true,
+  isActive: true,
+  isPaused: true,
+  pausedAt: true,
+  totalPausedDuration: true,
+} as const;
 
 export async function resolveAccountOverview(
   ctx: GraphQLContext,
@@ -127,25 +163,26 @@ export async function resolveAccountOverview(
 ): Promise<AccountOverview> {
   // Amounts are persisted as decimal strings (i128 precision), so Prisma's
   // numeric `_sum` aggregate cannot be used; sum them in BigInt here instead.
-  // A single OR query returns self-directed streams once, even when both
-  // the sender and recipient match the wallet.
-  const streams = await ctx.prisma.stream.findMany({
-    where: { OR: [{ sender: address }, { recipient: address }] },
-    select: {
-      streamId: true,
-      recipient: true,
-      tokenAddress: true,
-      depositedAmount: true,
-      withdrawnAmount: true,
-      ratePerSecond: true,
-      startTime: true,
-      lastUpdateTime: true,
-      isActive: true,
-      isPaused: true,
-      pausedAt: true,
-      totalPausedDuration: true,
-    },
-  });
+  //
+  // Same cap as the REST summary (#1852): at most MAX_USER_STREAMS of the most
+  // recent streams per direction. Self-directed streams appear in both lists
+  // and are counted once.
+  const [outgoing, incoming] = await Promise.all([
+    ctx.prisma.stream.findMany({
+      where: { sender: address },
+      orderBy: { startTime: "desc" },
+      take: MAX_USER_STREAMS,
+      select: OVERVIEW_SELECT,
+    }),
+    ctx.prisma.stream.findMany({
+      where: { recipient: address },
+      orderBy: { startTime: "desc" },
+      take: MAX_USER_STREAMS,
+      select: OVERVIEW_SELECT,
+    }),
+  ]);
+  const streams = [...new Map([...outgoing, ...incoming].map((s) => [s.streamId, s])).values()];
+  const truncated = outgoing.length >= MAX_USER_STREAMS || incoming.length >= MAX_USER_STREAMS;
 
   let deposited = 0n;
   let withdrawn = 0n;
@@ -166,6 +203,7 @@ export async function resolveAccountOverview(
     totalWithdrawn: withdrawn.toString(),
     totalClaimable: claimable.toString(),
     activeStreams,
+    truncated,
   };
 }
 

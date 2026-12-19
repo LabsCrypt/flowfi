@@ -29,6 +29,7 @@ import {
   setUserStreamSummaryCache,
   type UserStreamSummary,
 } from "../services/user-summary-cache.js";
+import { MAX_USER_STREAMS } from '../lib/query-limits.js';
 
 const DEFAULT_STREAM_PAGE_SIZE = 20;
 const MAX_STREAM_PAGE_SIZE = 100;
@@ -48,7 +49,7 @@ export const EMBEDDED_EVENTS_LIMIT = 20;
  * reflect only the most recent streams) plus a `truncated` flag so the
  * frontend can offer a pagination or export fallback.
  */
-export const MAX_USER_STREAMS = 500;
+export { MAX_USER_STREAMS };
 
 function sumStringI128(values: string[]): string {
   let total = 0n;

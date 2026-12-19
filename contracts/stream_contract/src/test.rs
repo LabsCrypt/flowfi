@@ -8929,3 +8929,182 @@ fn test_conditional_milestone_sum_overflow_returns_arithmetic_overflow() {
         client.try_create_conditional_stream(&sender, &recipient, &token, &1_000, &milestones);
     assert_eq!(result, Err(Ok(StreamError::ArithmeticOverflow)));
 }
+
+// ─── #1985: allowance-stream edge cases beside an escrowed stream ──────────
+//
+// Each test runs an allowance stream next to an unrelated escrowed stream on
+// the same token, then checks two things: the allowance stream's payouts come
+// from the sender through the approval, and the escrowed stream's recipient can
+// still withdraw its whole deposit from the pool afterwards.
+
+/// Drain the escrowed stream from `allowance_stream_beside_escrow` (1_000 over
+/// 100s, created at t=0) and check it pays out in full from the pooled escrow.
+fn assert_escrow_pays_out_in_full(
+    env: &Env,
+    client: &StreamContractClient,
+    token: &Address,
+    escrowed: u64,
+) {
+    let token_client = token::Client::new(env, token);
+    let escrow_recipient = client.get_stream(&escrowed).unwrap().recipient;
+    let before = token_client.balance(&escrow_recipient);
+
+    advance(env, 1_000);
+    assert_eq!(client.withdraw(&escrow_recipient, &escrowed), 1_000);
+
+    assert_eq!(token_client.balance(&escrow_recipient), before + 1_000);
+    assert_eq!(token_client.balance(&client.address), 0);
+}
+
+#[test]
+fn test_1985_cancel_allowance_stream_pays_vested_from_sender_and_leaves_escrow_intact() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token, client, sender, recipient, id, escrowed) = allowance_stream_beside_escrow(&env);
+    let token_client = token::Client::new(&env, &token);
+
+    advance(&env, 25);
+    client.cancel_stream(&sender, &id);
+
+    // 25s at 10/s vested and was pulled from the sender through the approval.
+    assert_eq!(token_client.balance(&recipient), 250);
+    assert_eq!(token_client.balance(&sender), 750);
+    assert_eq!(token_client.allowance(&sender, &client.address), 750);
+    // Nothing was paid out of, or refunded from, the pooled escrow.
+    assert_eq!(token_client.balance(&client.address), 1_000);
+
+    let stream = client.get_stream(&id).unwrap();
+    assert_eq!(stream.status, StreamStatus::Cancelled);
+    assert!(!stream.is_active);
+    assert_eq!(stream.withdrawn_amount, 250);
+
+    // The cancelled stream pays nothing more, however long the ledger runs.
+    advance(&env, 1_000);
+    assert_stream_error!(
+        client.try_withdraw(&recipient, &id),
+        StreamError::StreamInactive
+    );
+    assert_eq!(token_client.balance(&sender), 750);
+
+    assert_escrow_pays_out_in_full(&env, &client, &token, escrowed);
+}
+
+#[test]
+fn test_1985_cancel_allowance_stream_before_anything_vests_moves_no_tokens() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token, client, sender, recipient, id, escrowed) = allowance_stream_beside_escrow(&env);
+    let token_client = token::Client::new(&env, &token);
+
+    client.cancel_stream(&sender, &id);
+
+    assert_eq!(token_client.balance(&recipient), 0);
+    assert_eq!(token_client.balance(&sender), 1_000);
+    assert_eq!(token_client.allowance(&sender, &client.address), 1_000);
+    assert_eq!(token_client.balance(&client.address), 1_000);
+    assert_eq!(
+        client.get_stream(&id).unwrap().status,
+        StreamStatus::Cancelled
+    );
+
+    assert_escrow_pays_out_in_full(&env, &client, &token, escrowed);
+}
+
+#[test]
+fn test_1985_resolve_dispute_approved_on_allowance_stream_leaves_escrow_withdrawable() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token, client, sender, recipient, id, escrowed) = allowance_stream_beside_escrow(&env);
+    let token_client = token::Client::new(&env, &token);
+    let arbiter = Address::generate(&env);
+
+    client.set_stream_arbiter(&sender, &id, &Some(arbiter.clone()));
+    advance(&env, 40);
+    client.request_dispute(&sender, &id);
+    client.resolve_dispute(&arbiter, &id, &true);
+
+    // Approved: the stream ends, the recipient keeps the vested 400 (from the
+    // sender), and the unvested 600 simply stays in the sender's balance.
+    assert_eq!(token_client.balance(&recipient), 400);
+    assert_eq!(token_client.balance(&sender), 600);
+    assert_eq!(token_client.allowance(&sender, &client.address), 600);
+    assert_eq!(token_client.balance(&client.address), 1_000);
+    assert_eq!(
+        client.get_stream(&id).unwrap().status,
+        StreamStatus::Cancelled
+    );
+
+    advance(&env, 1_000);
+    assert_stream_error!(
+        client.try_withdraw(&recipient, &id),
+        StreamError::StreamInactive
+    );
+
+    assert_escrow_pays_out_in_full(&env, &client, &token, escrowed);
+}
+
+#[test]
+fn test_1985_transfer_recipient_on_allowance_stream_keeps_pulling_from_sender() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token, client, sender, recipient, id, escrowed) = allowance_stream_beside_escrow(&env);
+    let token_client = token::Client::new(&env, &token);
+    let new_recipient = Address::generate(&env);
+
+    advance(&env, 30);
+    client.transfer_recipient(&recipient, &id, &new_recipient);
+
+    // What vested before the transfer settled to the old recipient, from the sender.
+    assert_eq!(token_client.balance(&recipient), 300);
+    assert_eq!(token_client.balance(&sender), 700);
+    assert_eq!(token_client.balance(&client.address), 1_000);
+
+    // The old recipient can no longer withdraw; the new one accrues from here.
+    advance(&env, 20);
+    assert_stream_error!(
+        client.try_withdraw(&recipient, &id),
+        StreamError::Unauthorized
+    );
+    assert_eq!(client.withdraw(&new_recipient, &id), 200);
+    assert_eq!(token_client.balance(&new_recipient), 200);
+    assert_eq!(token_client.balance(&sender), 500);
+    assert_eq!(token_client.allowance(&sender, &client.address), 500);
+    // Still nothing from the pool.
+    assert_eq!(token_client.balance(&client.address), 1_000);
+
+    assert_escrow_pays_out_in_full(&env, &client, &token, escrowed);
+}
+
+#[test]
+fn test_1985_create_allowance_stream_rejects_allowance_below_duration() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token, _) = create_token(&env);
+    let client = create_contract(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let token_client = token::Client::new(&env, &token);
+    let expiry = env.ledger().sequence() + 1_000;
+
+    // Each allowance is smaller than the duration, so the per-second rate
+    // would round down to zero and the stream could never pay out.
+    for (allowance, duration) in [(1_i128, 2_u64), (500, 501), (999_999, 1_000_000)] {
+        token_client.approve(&sender, &client.address, &allowance, &expiry);
+        assert_stream_error!(
+            client.try_create_allowance_stream(&sender, &recipient, &token, &duration),
+            StreamError::InvalidRate
+        );
+    }
+
+    // A rejected creation stores no stream and consumes no stream id.
+    assert_eq!(client.stream_count(), 0);
+
+    // At the boundary (allowance == duration) the rate is 1/s and creation succeeds.
+    token_client.approve(&sender, &client.address, &100, &expiry);
+    let id = client.create_allowance_stream(&sender, &recipient, &token, &100);
+    let stream = client.get_stream(&id).unwrap();
+    assert_eq!(id, 1);
+    assert_eq!(stream.rate_per_second, 1);
+    assert_eq!(stream.deposited_amount, 100);
+    assert!(stream.is_allowance_based);
+}

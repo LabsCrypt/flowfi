@@ -40,7 +40,19 @@ const STELLAR_NETWORK =
     ? StellarSdk.Networks.PUBLIC
     : StellarSdk.Networks.TESTNET;
 
-// In-memory challenge store: publicKey -> { nonce, expiresAt }
+/** How long a client has to sign and return a challenge. */
+export const CHALLENGE_TTL_MS = 60_000;
+
+/**
+ * A challenge is usable until, but not at, its `expiresAt` (milliseconds).
+ * The same rule decides the sweep and the verify check, so a challenge the
+ * sweep would keep is never refused, and vice versa (#1728).
+ */
+export const isChallengeExpired = (challenge: { expiresAt: number }, now = Date.now()): boolean =>
+  now >= challenge.expiresAt;
+
+// In-memory challenge store: publicKey -> { nonce, expiresAt }. One live
+// challenge per key: issuing a new one replaces (and so invalidates) the old.
 const challenges = new Map<string, { nonce: string; expiresAt: number }>();
 const DEFAULT_CHALLENGE_SWEEP_INTERVAL_MS = 5 * 60 * 1000;
 let challengeSweepTimer: NodeJS.Timeout | undefined;
@@ -57,7 +69,7 @@ function resolveChallengeSweepIntervalMs(): number {
 export function sweepExpiredChallenges(now = Date.now()): number {
   let deleted = 0;
   for (const [publicKey, challenge] of challenges.entries()) {
-    if (challenge.expiresAt < now) {
+    if (isChallengeExpired(challenge, now)) {
       challenges.delete(publicKey);
       deleted += 1;
     }
@@ -154,8 +166,10 @@ export function issueChallenge(req: Request, res: Response): void {
     return;
   }
   const nonce = crypto.randomBytes(32).toString('hex');
-  challenges.set(publicKey, { nonce, expiresAt: Date.now() + 60_000 }); // 60s to sign
-  res.json({ nonce, expiresAt: Date.now() + 60_000 });
+  // One timestamp for both, so the expiry the client is told is the one enforced.
+  const expiresAt = Date.now() + CHALLENGE_TTL_MS;
+  challenges.set(publicKey, { nonce, expiresAt });
+  res.json({ nonce, expiresAt });
 }
 
 export const __authChallengeTestUtils = {
@@ -177,7 +191,9 @@ export function verifyChallenge(req: Request, res: Response): void {
   }
 
   const challenge = challenges.get(publicKey);
-  if (!challenge || challenge.expiresAt < Date.now()) {
+  if (!challenge || isChallengeExpired(challenge)) {
+    // Drop an expired challenge now rather than at the next sweep.
+    if (challenge) challenges.delete(publicKey);
     sendApiError(res, 401, 'UNAUTHORIZED', 'Challenge expired or not found');
     return;
   }
@@ -211,6 +227,7 @@ export function verifyChallenge(req: Request, res: Response): void {
       return;
     }
 
+    // Single use: the same signed transaction cannot be replayed for a second token.
     challenges.delete(publicKey);
     auditLog('auth.verify', publicKey);
 
