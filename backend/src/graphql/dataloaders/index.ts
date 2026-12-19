@@ -36,26 +36,60 @@ export async function batchStreamsByIds(
 }
 
 /**
- * Group events for multiple streams in a single indexed query, preserving the
- * requested key order.
+ * Most events returned for one stream by `Stream.events`: the most recent
+ * ones, newest first. The full history is available from the REST events
+ * endpoint, which paginates.
+ */
+export const MAX_EVENTS_PER_STREAM = 100;
+
+const EVENT_ORDER = [{ timestamp: "desc" as const }, { id: "asc" as const }];
+
+/**
+ * Group the most recent events (at most `MAX_EVENTS_PER_STREAM` each) for
+ * multiple streams, preserving the requested key order (#1852).
+ *
+ * The common case is one indexed query bounded at `MAX_EVENTS_PER_STREAM` rows
+ * per key. If that bound is hit, one busy stream may have used up rows another
+ * stream was owed, so each stream left short is re-read on its own (also
+ * bounded). Every stream gets exactly its newest events, up to the cap, and no
+ * query is unbounded.
  */
 export async function batchEventsByStreamIds(
   prisma: PrismaClient,
   streamIds: readonly bigint[],
 ): Promise<StreamEvent[][]> {
+  const keys = [...new Set(streamIds)];
+  const budget = MAX_EVENTS_PER_STREAM * keys.length;
   const rows = await prisma.streamEvent.findMany({
-    where: { streamId: { in: [...streamIds] } },
-    orderBy: { timestamp: "desc" },
+    where: { streamId: { in: keys } },
+    orderBy: EVENT_ORDER,
+    take: budget,
   });
+
   const byStream = new Map<bigint, StreamEvent[]>();
   for (const row of rows) {
     const bucket = byStream.get(row.streamId);
-    if (bucket) {
-      bucket.push(row);
-    } else {
+    if (!bucket) {
       byStream.set(row.streamId, [row]);
+    } else if (bucket.length < MAX_EVENTS_PER_STREAM) {
+      bucket.push(row);
     }
   }
+
+  if (rows.length >= budget) {
+    const short = keys.filter((id) => (byStream.get(id)?.length ?? 0) < MAX_EVENTS_PER_STREAM);
+    const refetched = await Promise.all(
+      short.map((id) =>
+        prisma.streamEvent.findMany({
+          where: { streamId: id },
+          orderBy: EVENT_ORDER,
+          take: MAX_EVENTS_PER_STREAM,
+        }),
+      ),
+    );
+    short.forEach((id, index) => byStream.set(id, refetched[index]!));
+  }
+
   return streamIds.map((id) => byStream.get(id) ?? []);
 }
 

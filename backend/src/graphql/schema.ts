@@ -23,7 +23,11 @@ import {
   resolveStreamToken,
   resolveStreams,
   type StreamsQueryArgs,
+  DEFAULT_STREAMS_PAGE_SIZE,
+  MAX_STREAMS_PAGE_SIZE,
 } from "./resolvers/stream.resolver.js";
+import { MAX_EVENTS_PER_STREAM } from "./dataloaders/index.js";
+import { MAX_USER_STREAMS } from "../lib/query-limits.js";
 
 function asContext(ctx: unknown): GraphQLContext {
   return ctx as GraphQLContext;
@@ -53,6 +57,7 @@ const Stream = objectType({
     });
     t.nonNull.list.nonNull.field("events", {
       type: "StreamEvent",
+      description: `The stream's ${MAX_EVENTS_PER_STREAM} most recent events, newest first. Use the REST events endpoint for the full, paginated history.`,
       resolve: (source: any, _args: any, ctx: any) =>
         resolveStreamEvents(asContext(ctx), source.streamId),
     });
@@ -127,6 +132,9 @@ const AccountOverview = objectType({
     t.nonNull.string("totalWithdrawn");
     t.nonNull.string("totalClaimable");
     t.nonNull.int("activeStreams");
+    t.nonNull.boolean("truncated", {
+      description: `True when the wallet has more than ${MAX_USER_STREAMS} streams in either direction; totals then cover only the most recent ${MAX_USER_STREAMS} of each.`,
+    });
   },
 });
 
@@ -150,6 +158,7 @@ const Query = queryType({
     });
     t.nonNull.field("streams", {
       type: "StreamConnection",
+      description: `Streams, newest first. \`first\` defaults to ${DEFAULT_STREAMS_PAGE_SIZE} and is clamped to ${MAX_STREAMS_PAGE_SIZE}; page further with \`after\`.`,
       args: { first: intArg(), after: stringArg(), filter: StreamFilterInput },
       resolve: (_source: any, args: any, ctx: any) =>
         resolveStreams(asContext(ctx), args as StreamsQueryArgs),
