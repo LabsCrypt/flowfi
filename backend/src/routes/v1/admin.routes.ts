@@ -27,6 +27,7 @@ import logger, { auditLog } from '../../logger.js';
 import type { AuthenticatedRequest } from '../../types/auth.types.js';
 import { sorobanEventWorker } from '../../workers/soroban-event-worker.js';
 import { sendApiError } from '../../lib/api-error.js';
+import { MAX_LEDGER_SEQUENCE, parseLedgerSequence } from '../../lib/ledger-sequence.js';
 
 const router = Router();
 
@@ -375,6 +376,9 @@ router.get('/indexer/status', async (req: Request, res: Response) => {
  *             properties:
  *               ledger:
  *                 type: integer
+ *                 minimum: 0
+ *                 maximum: 4294967295
+ *                 description: Ledger sequence (uint32). A string of decimal digits is also accepted.
  *     responses:
  *       200:
  *         description: Reset successful
@@ -411,9 +415,17 @@ router.get('/indexer/status', async (req: Request, res: Response) => {
  *               $ref: '#/components/schemas/Error'
  */
 router.post('/indexer/reset', async (req: Request, res: Response) => {
-  const ledger = Number(req.body?.ledger);
-  if (!Number.isInteger(ledger) || ledger < 0) {
-    sendApiError(res, 400, 'BAD_REQUEST', 'ledger must be a non-negative integer');
+  // Strict: a JSON integer or a digit string within uint32 (#1726). A missing,
+  // fractional, negative, unsafe or coercible value (null, true, "", "0x10")
+  // is a 400, never a reset to some other ledger.
+  const ledger = parseLedgerSequence(req.body?.ledger);
+  if (ledger === null) {
+    sendApiError(
+      res,
+      400,
+      'BAD_REQUEST',
+      `ledger must be a non-negative integer no greater than ${MAX_LEDGER_SEQUENCE}`,
+    );
     return;
   }
 
