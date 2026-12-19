@@ -39,15 +39,25 @@ export const StreamDetailsModal: React.FC<StreamDetailsModalProps> = ({
                 className="glass-card relative w-full max-w-2xl mx-4 rounded-3xl border border-glass-border p-8 shadow-2xl animate-in fade-in zoom-in-95"
             >
                 {/* Header */}
-                <div className="flex items-center justify-between mb-8">
-                    <div>
+                <div className="flex items-start justify-between gap-4 mb-8">
+                    <div className="min-w-0">
                         <h2 id="stream-details-modal-title" className="text-2xl font-black tracking-tight">Stream Details</h2>
-                        <p className="text-sm text-slate-400 font-mono">ID: {stream.id}</p>
+                        {/* One-click Stream ID badge (#1633): the whole pill is the copy button. */}
+                        <CopyButton
+                            text={stream.id}
+                            label={`ID: ${stream.id}`}
+                            copiedLabel="Copied!"
+                            ariaLabel="Copy Stream ID"
+                            copiedAriaLabel="Stream ID copied"
+                            successMessage="Stream ID copied"
+                            showLabel
+                            className="mt-2 max-w-full rounded-full border border-glass-border bg-white/5 px-3 py-1 font-mono text-xs sm:text-sm [&>span:first-of-type]:truncate"
+                        />
                     </div>
                     <button
                         onClick={onClose}
                         aria-label="Close"
-                        className="p-2 rounded-full hover:bg-white/10 text-slate-400 transition-colors"
+                        className="shrink-0 p-2 rounded-full hover:bg-white/10 text-slate-400 transition-colors"
                     >
                         <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />

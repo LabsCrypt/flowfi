@@ -107,3 +107,78 @@ describe("StreamDetailsModal clipboard copy", () => {
     ).toBeInTheDocument();
   });
 });
+
+describe("StreamDetailsModal Stream ID badge (#1633)", () => {
+  const originalClipboard = navigator.clipboard;
+
+  afterEach(() => {
+    vi.clearAllMocks();
+    Object.defineProperty(navigator, "clipboard", {
+      value: originalClipboard,
+      configurable: true,
+      writable: true,
+    });
+  });
+
+  const renderModal = (stream: Stream = STREAM) =>
+    render(
+      <StreamDetailsModal
+        stream={stream}
+        onClose={vi.fn()}
+        onCancelClick={vi.fn()}
+        onTopUpClick={vi.fn()}
+      />,
+    );
+
+  it("shows the Stream ID in a copy badge named for screen readers", () => {
+    renderModal();
+
+    const badge = screen.getByRole("button", { name: "Copy Stream ID" });
+    expect(badge).toHaveTextContent("ID: stream-1");
+  });
+
+  it("copies the Stream ID and shows the checkmark state on click", async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+      writable: true,
+    });
+    renderModal();
+
+    await user.click(screen.getByRole("button", { name: "Copy Stream ID" }));
+
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("stream-1"));
+    const copied = await screen.findByRole("button", { name: "Stream ID copied" });
+    expect(copied).toHaveTextContent("Copied!");
+    expect(toastSuccess).toHaveBeenCalledWith("Stream ID copied");
+  });
+
+  it("can be reached and activated from the keyboard", async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+      writable: true,
+    });
+    renderModal();
+
+    const badge = screen.getByRole("button", { name: "Copy Stream ID" });
+    badge.focus();
+    expect(badge).toHaveFocus();
+    await user.keyboard("{Enter}");
+
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("stream-1"));
+  });
+
+  it("keeps a long ID inside the header: the badge can shrink and its label truncates", () => {
+    renderModal({ ...STREAM, id: "9".repeat(40) });
+
+    const badge = screen.getByRole("button", { name: "Copy Stream ID" });
+    expect(badge.className).toContain("max-w-full");
+    expect(badge.parentElement?.className).toContain("min-w-0");
+    expect(screen.getByRole("button", { name: "Close" }).className).toContain("shrink-0");
+  });
+});
