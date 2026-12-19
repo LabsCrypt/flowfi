@@ -13,6 +13,7 @@ import { Button } from "@/components/ui/Button";
 import { useModalDialog } from "@/hooks/useModalDialog";
 import toast from "react-hot-toast";
 import { transactionSuccessToast } from "@/lib/transaction-feedback";
+import { computeCancelSplit, formatTenths } from "@/lib/cancel-split";
 
 interface CancelConfirmModalProps {
   streamId: string;
@@ -20,6 +21,10 @@ interface CancelConfirmModalProps {
   token: string;
   deposited: number;
   withdrawn: number;
+  /** With the timing fields below, lets the split include what vested since the last withdrawal. */
+  ratePerSecond?: number;
+  lastUpdateTime?: number;
+  pausedAt?: number | null;
   onConfirm: (streamId: string) => Promise<void>;
   onClose: () => void;
 }
@@ -30,10 +35,20 @@ export const CancelConfirmModal: React.FC<CancelConfirmModalProps> = ({
   token,
   deposited,
   withdrawn,
+  ratePerSecond,
+  lastUpdateTime,
+  pausedAt,
   onConfirm,
   onClose,
 }) => {
   const [isSubmitting, setIsSubmitting] = useState(false);
+  // "Now" for the vested amount, read once when the modal opens (render must
+  // stay pure; the split is an estimate for the moment of confirmation).
+  const [openedAtSeconds] = useState(() => Math.floor(Date.now() / 1000));
+  const split = computeCancelSplit(
+    { deposited, withdrawn, ratePerSecond, lastUpdateTime, pausedAt },
+    openedAtSeconds,
+  );
 
   const dialogRef = useModalDialog({ onClose, isCloseDisabled: isSubmitting });
 
@@ -112,12 +127,46 @@ export const CancelConfirmModal: React.FC<CancelConfirmModalProps> = ({
           </div>
         </div>
 
+        {/* Streamed vs refunded split (#1639) */}
+        {split && (
+          <div className="mb-6" data-testid="cancel-split">
+            <div className="mb-2 flex justify-between text-xs font-medium">
+              <span className="text-accent">
+                {formatTenths(split.streamedTenths)} Streamed
+              </span>
+              <span className="text-slate-300">
+                {formatTenths(split.refundedTenths)} Refunded
+              </span>
+            </div>
+            <div
+              role="img"
+              aria-label={`${formatTenths(split.streamedTenths)} streamed to the recipient, ${formatTenths(split.refundedTenths)} refunded to you`}
+              className="flex h-2.5 w-full overflow-hidden rounded-full bg-white/10"
+            >
+              <div
+                data-testid="cancel-split-streamed"
+                className="h-full bg-accent"
+                style={{ width: `${split.streamedTenths / 10}%` }}
+              />
+              <div
+                data-testid="cancel-split-refunded"
+                className="h-full bg-slate-400/60"
+                style={{ width: `${split.refundedTenths / 10}%` }}
+              />
+            </div>
+            <div className="mt-2 flex justify-between text-xs text-slate-400">
+              <span>Recipient keeps {split.streamed} {token}</span>
+              <span>Returned to you {split.refunded} {token}</span>
+            </div>
+          </div>
+        )}
+
         {/* Consequence note */}
         <div className="mb-6 p-3 rounded-lg bg-red-500/10 border border-red-500/20 text-sm text-red-300">
           <strong className="text-red-400">What happens:</strong> The stream stops immediately.
-          The recipient keeps any already-withdrawn funds. Remaining funds
-          ({remaining} {token}) stay locked in the contract until the recipient withdraws
-          or the admin resolves them.
+          The recipient keeps what they have withdrawn and is paid what has vested so far;
+          the unvested part of the remaining {remaining} {token} is refunded to your wallet
+          in the same transaction.
         </div>
 
         {/* Actions */}

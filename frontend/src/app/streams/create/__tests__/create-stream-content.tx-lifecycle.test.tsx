@@ -18,6 +18,9 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, waitFor, fireEvent, act } from "@testing-library/react";
 
 const VALID_KEY = "GAV4A377RAEV6YVAWZVHXF4VZD5ZBXGIKEMNHV5YIMV5LIKSNQVYUBR7";
+// The connected wallet. Distinct from the recipient: a stream to oneself is
+// rejected (#1632).
+const SENDER_KEY = "GDVEU3DD4KOFECV66VIHWEZOYX4ZKR3WV27L464SIIPOU2IUI3JCZA57";
 
 const push = vi.fn();
 const searchParamsMock = { get: vi.fn() };
@@ -91,7 +94,7 @@ describe("CreateStreamContent transaction lifecycle (issue #1794)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     searchParamsMock.get.mockReturnValue(null);
-    mockUseWallet.mockReturnValue({ status: "connected", session: { publicKey: VALID_KEY } });
+    mockUseWallet.mockReturnValue({ status: "connected", session: { publicKey: SENDER_KEY } });
     mockedFetchBalance.mockResolvedValue("1000");
     mockedCreateStream.mockResolvedValue({ success: true, txHash: "tx_hash" });
   });
@@ -113,7 +116,7 @@ describe("CreateStreamContent transaction lifecycle (issue #1794)", () => {
     const call = mockedCreateStream.mock.calls[0];
     expect(call).toBeDefined();
     const [session, params] = call!;
-    expect(session.publicKey).toBe(VALID_KEY);
+    expect(session.publicKey).toBe(SENDER_KEY);
     expect(params.recipient).toBe(VALID_KEY);
     expect(params.amount).toBe(1_000_000_000n); // 100 * 10^7 stroops
     expect(params.durationSeconds).toBe(2_592_000n); // 30 days

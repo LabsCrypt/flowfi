@@ -10,6 +10,7 @@ import {
   replaceBatchCSVRow,
   generateSampleCSV,
   formatAmount,
+  SAMPLE_CSV_FILENAME,
   type BatchValidationSummary,
   type ValidatedBatchStreamEntry,
 } from "@/lib/csv-parser";
@@ -101,15 +102,16 @@ export function BatchStreamWizard({
 
   const handleDownloadSample = useCallback(() => {
     const csv = generateSampleCSV();
-    const blob = new Blob([csv], { type: "text/csv" });
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = "flowfi-batch-template.csv";
+    a.download = SAMPLE_CSV_FILENAME;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    // Revoking in the same tick can cancel the download in some browsers.
+    setTimeout(() => URL.revokeObjectURL(url), 0);
     toast.success("Sample CSV downloaded");
   }, []);
 
@@ -212,14 +214,6 @@ export function BatchStreamWizard({
                   Upload a CSV with recipient addresses and stream amounts
                 </p>
               </div>
-              <Button
-                variant="outline"
-                onClick={handleDownloadSample}
-                className="flex items-center gap-2"
-              >
-                <Download className="h-4 w-4" />
-                Download Template
-              </Button>
             </div>
 
             {/* Token selector */}
@@ -278,8 +272,26 @@ export function BatchStreamWizard({
                 or click to browse
               </p>
               <p className="text-xs text-slate-500 mt-4">
-                Required columns: recipient, amount, duration_seconds, cliff_seconds
+                Required columns: recipient, amount, duration_seconds. Optional: cliff_seconds, memo
               </p>
+            </div>
+
+            {/* Sits right under the dropzone rather than inside it: the
+                dropzone is itself a button, and buttons must not nest. */}
+            <div className="flex flex-col items-center gap-1 text-center sm:flex-row sm:justify-center sm:gap-3">
+              <p className="text-sm text-slate-400" id="batch-sample-hint">
+                Not sure about the format?
+              </p>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={handleDownloadSample}
+                className="flex items-center gap-2"
+                aria-describedby="batch-sample-hint"
+              >
+                <Download className="h-4 w-4" aria-hidden="true" />
+                Download Sample CSV
+              </Button>
             </div>
 
             {validation && (
@@ -362,11 +374,16 @@ export function BatchStreamWizard({
                             className="w-full bg-slate-800 border border-slate-600 rounded px-2 py-1 text-sm"
                           />
                         ) : (
-                          <span className="font-mono text-xs break-all">
-                            {entry.recipient.length > 20
-                              ? `${entry.recipient.slice(0, 10)}...${entry.recipient.slice(-10)}`
-                              : entry.recipient}
-                          </span>
+                          <>
+                            <span className="font-mono text-xs break-all">
+                              {entry.recipient.length > 20
+                                ? `${entry.recipient.slice(0, 10)}...${entry.recipient.slice(-10)}`
+                                : entry.recipient}
+                            </span>
+                            {entry.memo && (
+                              <span className="mt-0.5 block text-xs text-slate-500">{entry.memo}</span>
+                            )}
+                          </>
                         )}
                       </td>
                       <td className="py-3 px-4">

@@ -580,6 +580,20 @@ export function DashboardView({ session, onDisconnect }: DashboardViewProps) {
     [snapshot, filteredOutgoing],
   );
 
+  /**
+   * Paused streams across both directions, for the sidebar badge (#1638).
+   * Counted from the full snapshot rather than the search-filtered lists, and
+   * by stream id, so a stream the wallet both sends and receives counts once.
+   */
+  const pausedCount = React.useMemo(() => {
+    if (!snapshot) return 0;
+    const ids = new Set<string>();
+    for (const stream of [...snapshot.outgoingStreams, ...snapshot.incomingStreams]) {
+      if (stream.status === "Paused") ids.add(stream.id);
+    }
+    return ids.size;
+  }, [snapshot]);
+
   /** Rows the j/k shortcuts move through for the currently active tab. */
   const navigableStreams = React.useMemo(() => {
     if (activeTab === "incoming") return filteredIncoming;
@@ -981,22 +995,31 @@ export function DashboardView({ session, onDisconnect }: DashboardViewProps) {
       <aside className="dashboard-sidebar">
         <div className="brand">FlowFi</div>
         <nav aria-label="Sidebar">
-          {SIDEBAR_ITEMS.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              className="sidebar-item"
-              data-active={activeTab === item.id ? "true" : undefined}
-              aria-current={activeTab === item.id ? "page" : undefined}
-              onClick={() => {
-                const params = new URLSearchParams(searchParams.toString());
-                params.set("tab", item.id);
-                router.replace(`?${params.toString()}`);
-              }}
-            >
-              {item.label}
-            </button>
-          ))}
+          {SIDEBAR_ITEMS.map((item) => {
+            const badge = item.id === "paused" && pausedCount > 0 ? pausedCount : null;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                className="sidebar-item"
+                data-active={activeTab === item.id ? "true" : undefined}
+                aria-current={activeTab === item.id ? "page" : undefined}
+                onClick={() => {
+                  const params = new URLSearchParams(searchParams.toString());
+                  params.set("tab", item.id);
+                  router.replace(`?${params.toString()}`);
+                }}
+              >
+                <span>{item.label}</span>
+                {badge !== null && (
+                  <span className="sidebar-badge" data-testid="paused-count-badge">
+                    {badge}
+                    <span className="sr-only"> {badge === 1 ? "stream" : "streams"}</span>
+                  </span>
+                )}
+              </button>
+            );
+          })}
         </nav>
       </aside>
 
@@ -1102,6 +1125,9 @@ export function DashboardView({ session, onDisconnect }: DashboardViewProps) {
           token={modal.stream.token}
           deposited={modal.stream.deposited}
           withdrawn={modal.stream.withdrawn}
+          ratePerSecond={modal.stream.ratePerSecond}
+          lastUpdateTime={modal.stream.lastUpdateTime}
+          pausedAt={modal.stream.pausedAt}
           onConfirm={handleCancelConfirm}
           onClose={() => setModal(null)}
         />

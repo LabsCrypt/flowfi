@@ -196,6 +196,9 @@ import { fetchTokenBalanceDisplay } from "@/lib/soroban";
 
 // Valid Stellar Ed25519 public key (correct StrKey checksum)
 const VALID_KEY = "GAV4A377RAEV6YVAWZVHXF4VZD5ZBXGIKEMNHV5YIMV5LIKSNQVYUBR7";
+// The connected wallet. Distinct from the recipient: a stream to oneself is
+// rejected (#1632).
+const SENDER_KEY = "GDVEU3DD4KOFECV66VIHWEZOYX4ZKR3WV27L464SIIPOU2IUI3JCZA57";
 
 // A different recipient, used to make sure polling does NOT pick it.
 const OTHER_KEY = "GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
@@ -224,7 +227,7 @@ function renderWizard(overrides: Partial<React.ComponentProps<typeof StreamCreat
     <StreamCreationWizard
       onClose={onClose}
       onSubmit={onSubmit}
-      walletPublicKey={VALID_KEY}
+      walletPublicKey={SENDER_KEY}
       {...overrides}
     />
   );
@@ -357,6 +360,24 @@ describe("StreamCreationWizard", () => {
     renderWizard();
     clickNext();
     fireEvent.change(screen.getByLabelText("Recipient Address"), { target: { value: VALID_KEY } });
+    clickNext();
+    expect(screen.getByText("Step 3 of 5")).toBeInTheDocument();
+  });
+
+  it("disables Next on step 2 while the recipient is the connected wallet (#1632)", () => {
+    renderWizard();
+    clickNext();
+    const next = () => screen.getByText("Next").closest("button")!;
+
+    fireEvent.change(screen.getByLabelText("Recipient Address"), {
+      target: { value: `  ${SENDER_KEY.toLowerCase()} ` },
+    });
+    expect(next()).toBeDisabled();
+    clickNext();
+    expect(screen.getByText("Step 2 of 5")).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("Recipient Address"), { target: { value: VALID_KEY } });
+    expect(next()).toBeEnabled();
     clickNext();
     expect(screen.getByText("Step 3 of 5")).toBeInTheDocument();
   });
@@ -717,7 +738,7 @@ describe("StreamCreationWizard", () => {
       <StreamCreationWizard
         onClose={vi.fn()}
         onSubmit={onSubmit}
-        walletPublicKey={VALID_KEY}
+        walletPublicKey={SENDER_KEY}
       />
     );
 
@@ -752,7 +773,7 @@ describe("StreamCreationWizard", () => {
       <StreamCreationWizard
         onClose={vi.fn()}
         onSubmit={onSubmit}
-        walletPublicKey={VALID_KEY}
+        walletPublicKey={SENDER_KEY}
       />
     );
 
@@ -791,7 +812,7 @@ describe("StreamCreationWizard", () => {
       <StreamCreationWizard
         onClose={vi.fn()}
         onSubmit={onSubmit}
-        walletPublicKey={VALID_KEY}
+        walletPublicKey={SENDER_KEY}
       />
     );
 
@@ -816,7 +837,7 @@ describe("StreamCreationWizard", () => {
       <StreamCreationWizard
         onClose={vi.fn()}
         onSubmit={onSubmit}
-        walletPublicKey={VALID_KEY}
+        walletPublicKey={SENDER_KEY}
       />
     );
 

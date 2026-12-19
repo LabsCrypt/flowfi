@@ -1,7 +1,8 @@
 /**
  * CSV Parser & Validator for Batch Stream Payroll Upload
  * 
- * Parses CSV files with columns: recipient, amount, duration_seconds, cliff_seconds
+ * Parses CSV files with columns: recipient, amount, duration_seconds and the
+ * optional cliff_seconds and memo.
  * Validates each row against Stellar address format and numeric constraints.
  */
 
@@ -11,7 +12,15 @@ export interface BatchStreamEntry {
   amount: string;
   durationSeconds: string;
   cliffSeconds: string;
+  /** Optional note for the row (#1637); at most MAX_MEMO_BYTES of UTF-8. */
+  memo?: string;
 }
+
+/** Stellar's text-memo limit, also used by the single-stream wizard. */
+export const MAX_MEMO_BYTES = 28;
+
+/** The file name the sample template downloads as. */
+export const SAMPLE_CSV_FILENAME = "flowfi-batch-template.csv";
 
 export interface ValidationError {
   field: string;
@@ -106,6 +115,12 @@ export function validateEntry(entry: BatchStreamEntry): ValidationError[] {
     }
   }
 
+  // Validate memo (optional)
+  const memo = entry.memo ?? "";
+  if (new TextEncoder().encode(memo).length > MAX_MEMO_BYTES) {
+    errors.push({ field: "memo", message: `Memo must be at most ${MAX_MEMO_BYTES} bytes` });
+  }
+
   // Validate cliff_seconds
   const cliffStr = entry.cliffSeconds.trim();
   if (cliffStr) {
@@ -161,6 +176,7 @@ export function parseBatchCSV(csvContent: string): BatchValidationSummary {
   const cliffIdx = header.findIndex(
     (h) => h.toLowerCase() === "cliff_seconds" || h.toLowerCase() === "cliff"
   );
+  const memoIdx = header.findIndex((h) => h.trim().toLowerCase() === "memo");
 
   // Validate required columns exist
   if (recipientIdx === -1 || amountIdx === -1 || durationIdx === -1) {
@@ -190,6 +206,7 @@ export function parseBatchCSV(csvContent: string): BatchValidationSummary {
       amount: columns[amountIdx] as string ?? "",
       durationSeconds: columns[durationIdx] as string ?? "",
       cliffSeconds: cliffIdx >= 0 ? ((columns[cliffIdx] as string) ?? "") : "0",
+      ...(memoIdx >= 0 ? { memo: ((columns[memoIdx] as string) ?? "").trim() } : {}),
     };
 
     const errors = validateEntry(entry);
@@ -300,13 +317,20 @@ export function replaceBatchCSVRow(
 }
 
 /**
- * Generates a sample CSV string for download
+ * The sample template offered for download (#1637): every column the parser
+ * reads, and two rows that pass validation as they are.
+ *
+ * The example recipients are well-formed public keys with valid checksums, so
+ * a re-uploaded template is accepted end to end; replace them with real
+ * recipients before executing. Durations are in seconds (30 and 90 days), and
+ * the second row vests nothing until a 7-day cliff.
  */
 export function generateSampleCSV(): string {
-  return `recipient,amount,duration_seconds,cliff_seconds
-GBBDIOEJGZHV5GFZQB4T7NKZQKRVNDQYXKW6Z3VJXZAVFQKZ5HM5J2EU,1500.00,2592000,0
-GBCKE5YFZTPDRGGB7FSC7GBF7S4D57GZB2CZ6BHWY5G7J74D7C236M2X,2200.50,5184000,604800
-GCBA6C5YC3FXYC4KC7LC5MC2P3C4R5C6C7U4VC5WC2X3YC2Z3AC4BC5C,1000.00,86400,0`;
+  return [
+    "recipient,amount,duration_seconds,cliff_seconds,memo",
+    "GBTL47RTFR5EKMZSXWOQU735WBK7LRPPDIDK3JTNTCZZ7NUBBRDTVSK2,1500.00,2592000,0,March payroll",
+    "GAFVCOWZWSJEAFOKBEBO2B4QITJ2YXN6YIYG6BUURQINVDVW4OPS3OL6,2200.5,7776000,604800,Contractor Q2",
+  ].join("\n") + "\n";
 }
 
 /**
