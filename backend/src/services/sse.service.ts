@@ -226,13 +226,22 @@ export class SSEService {
           ? { ...(data as Record<string, unknown>), _sandbox: true }
           : data;
 
-      this.writeToClient(client, `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
+      try {
+        const serialized = JSON.stringify(payload, (_, value) =>
+          typeof value === 'bigint' ? value.toString() : value
+        );
+        this.writeToClient(client, `event: ${event}\ndata: ${serialized}\n\n`);
+      } catch (err) {
+        logger.warn('[SSE] Failed to serialize event payload:', err);
+      }
     }
   }
 
   broadcastToStream(streamId: string, event: string, data: unknown): void {
     if (isRedisAvailable()) {
-      getPublisher()?.publish(`sse:stream:${streamId}`, JSON.stringify({ event, data }));
+      getPublisher()?.publish(`sse:stream:${streamId}`, JSON.stringify({ event, data }, (_, value) =>
+        typeof value === 'bigint' ? value.toString() : value
+      )).catch((err) => logger.warn('[Redis SSE] publish failed:', err));
     } else {
       this._localBroadcastToStream(streamId, event, data);
     }
@@ -240,7 +249,9 @@ export class SSEService {
 
   broadcastToUser(publicKey: string, event: string, data: unknown): void {
     if (isRedisAvailable()) {
-      getPublisher()?.publish(`sse:user:${publicKey}`, JSON.stringify({ event, data }));
+      getPublisher()?.publish(`sse:user:${publicKey}`, JSON.stringify({ event, data }, (_, value) =>
+        typeof value === 'bigint' ? value.toString() : value
+      )).catch((err) => logger.warn('[Redis SSE] publish failed:', err));
     } else {
       this._localBroadcastToUser(publicKey, event, data);
     }
@@ -318,6 +329,7 @@ export class SSEService {
         this.sendHeartbeat();
       });
     }, HEARTBEAT_INTERVAL_MS);
+    this.heartbeatTimer.unref?.();
   }
 
   private getWritableLength(res: Response): number {
