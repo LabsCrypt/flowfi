@@ -30,6 +30,10 @@ await client.batchWithdraw([streamId], signer);
 await client.cancelStream(streamId, signer);
 ```
 
+`FlowFiClient` passes its `networkPassphrase` to the signer on every call. When you call `KeypairSigner.signTransaction` yourself, pass `{ networkPassphrase }` or give the signer a default with `new KeypairSigner(secret, Networks.PUBLIC)`: it no longer falls back to Testnet, so it never signs silently for the wrong network.
+
+`FlowFiClient` passes its `networkPassphrase` to the signer on every call. When you call `KeypairSigner.signTransaction` yourself, pass `{ networkPassphrase }` or give the signer a default with `new KeypairSigner(secret, Networks.PUBLIC)`: it no longer falls back to Testnet, so it never signs silently for the wrong network.
+
 Browser (Freighter):
 
 ```ts

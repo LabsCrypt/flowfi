@@ -91,4 +91,26 @@ describe('CONTRACT_ERRORS and parseContractError (#1657)', () => {
       expect(parseContractError(12345)).toBeNull();
     });
   });
+
+  it('maps codes 49 and 50 to PositionNotFound and ArbiterLocked (#1981)', () => {
+    expect(CONTRACT_ERRORS[49]).toEqual({
+      code: 49,
+      name: 'PositionNotFound',
+      message: expect.stringContaining('position metadata'),
+    });
+    expect(CONTRACT_ERRORS[50]).toEqual({
+      code: 50,
+      name: 'ArbiterLocked',
+      message: expect.stringContaining('arbiter'),
+    });
+    expect(parseContractError('Error(Contract, #49)')?.name).toBe('PositionNotFound');
+    expect(parseContractError('HostError: Error(Contract, #50)')?.name).toBe('ArbiterLocked');
+  });
+
+  it('covers every StreamError code 1 through 50 with no gaps', () => {
+    for (let code = 1; code <= 50; code += 1) {
+      expect(CONTRACT_ERRORS[code]?.code, `code ${code}`).toBe(code);
+      expect(parseContractError(`Error(Contract, #${code})`)?.name).not.toMatch(/^ContractError_/);
+    }
+  });
 });
