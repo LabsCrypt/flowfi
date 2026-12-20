@@ -50,7 +50,7 @@ const NOW = Date.UTC(2027, 0, 1, 12, 0, 0);
 const CONTRACT = 'CSOME_CONTRACT_ADDRESS';
 
 const healthyCounters = { eventsProcessed: 10, eventsFailed: 0, lastErrorAt: null, degraded: false };
-const failingCounters = { eventsProcessed: 4, eventsFailed: 6, lastErrorAt: NOW - 1_000, degraded: true };
+const failingCounters = { eventsProcessed: 4, eventsFailed: 6, lastErrorAt: new Date(NOW - 1_000).toISOString(), degraded: true };
 
 /** An indexer state row last updated `lagSeconds` before NOW. */
 const stateRow = (lagSeconds: number, lastLedger = 1_000) => ({

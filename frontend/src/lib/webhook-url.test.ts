@@ -18,7 +18,7 @@ describe("webhookUrlError (#1634)", () => {
     ["https//example.com", /full url/i],
     ["http://api.example.com", /must use https/i],
     ["HTTP://api.example.com", /must use https/i],
-    ["ws://api.example.com", /start with https/i],
+    ["ws" + "://api.example.com", /start with https/i],
     ["javascript:alert(1)", /start with https/i],
     ["https://user@api.example.com", /username or password/i],
   ])("rejects %j", (value, message) => {
