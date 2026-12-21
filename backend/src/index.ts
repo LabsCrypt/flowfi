@@ -1,22 +1,29 @@
+// Environment must be loaded before *any* other module is evaluated: several
+// of them read process.env at import time (issue #1998).
+import "./config/dotenv.js";
+
 // OpenTelemetry must be initialised before any instrumented module is loaded —
 // the auto-instrumentations patch http/express/pg at require time.
 import "./lib/otel.js";
 
-import dotenv from "dotenv";
 import app from "./app.js";
 import { loadEnv } from "./config/env.js";
 import logger from "./logger.js";
-import { startWorkers, stopWorkers } from "./workers/index.js";
+import {
+  startWorkers,
+  stopWorkers,
+} from "./workers/index.js";
 import { sseService } from "./services/sse.service.js";
-import { connectRedis, disconnectRedis } from "./lib/redis.js";
+import {
+  connectRedis,
+  disconnectRedis,
+} from "./lib/redis.js";
 import { rpcPool } from "./lib/rpc-pool.js";
 import {
   createShutdown,
   startServer,
   type MigrationRecord,
 } from "./server-lifecycle.js";
-
-dotenv.config();
 
 // Fail fast on missing/invalid DATABASE_URL, PORT, NODE_ENV, SOROBAN_RPC_URL
 // before any connection is attempted (issue #1646).

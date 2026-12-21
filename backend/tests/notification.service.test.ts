@@ -4,6 +4,9 @@ const { prismaMock, webpushMock } = vi.hoisted(() => ({
   prismaMock: {
     pushSubscription: {
       findMany: vi.fn(),
+      findUnique: vi.fn(),
+      create: vi.fn(),
+      updateMany: vi.fn(),
       upsert: vi.fn(),
       deleteMany: vi.fn(),
     },
@@ -15,7 +18,11 @@ const { prismaMock, webpushMock } = vi.hoisted(() => ({
       create: vi.fn(),
       findUnique: vi.fn(),
       update: vi.fn(),
+      updateMany: vi.fn(),
     },
+    // Interactive transactions run the callback against the same mock, so
+    // the tests can assert on the calls made inside it.
+    $transaction: vi.fn(),
   },
   webpushMock: {
     setVapidDetails: vi.fn(),
@@ -66,6 +73,9 @@ describe('NotificationService', () => {
 
   beforeEach(() => {
     vi.resetAllMocks();
+    prismaMock.$transaction.mockImplementation(
+      async (fn: (tx: typeof prismaMock) => unknown) => fn(prismaMock),
+    );
     process.env = {
       ...originalEnv,
       VAPID_PUBLIC_KEY: 'test-vapid-public-key',
@@ -324,26 +334,22 @@ describe('NotificationService', () => {
   });
 
   describe('subscription and link management helpers', () => {
-    it('subscribes web push endpoint via upsert', async () => {
-      prismaMock.pushSubscription.upsert.mockResolvedValue({ id: 'sub-1' });
+    const subscribeInput = {
+      address: 'GUSER123',
+      endpoint: 'https://push.example.com/endpoint',
+      keys: { p256dh: 'p256dh-key', auth: 'auth-key' },
+      userAgent: 'Mozilla/5.0',
+    };
+
+    it('creates a new web push subscription for an unregistered endpoint', async () => {
+      prismaMock.pushSubscription.findUnique.mockResolvedValue(null);
+      prismaMock.pushSubscription.create.mockResolvedValue({ id: 'sub-1' });
 
       const service = new NotificationService();
-      await service.subscribeWebPush({
-        address: 'GUSER123',
-        endpoint: 'https://push.example.com/endpoint',
-        keys: { p256dh: 'p256dh-key', auth: 'auth-key' },
-        userAgent: 'Mozilla/5.0',
-      });
+      await service.subscribeWebPush(subscribeInput);
 
-      expect(prismaMock.pushSubscription.upsert).toHaveBeenCalledWith({
-        where: { endpoint: 'https://push.example.com/endpoint' },
-        update: {
-          address: 'GUSER123',
-          p256dh: 'p256dh-key',
-          auth: 'auth-key',
-          userAgent: 'Mozilla/5.0',
-        },
-        create: {
+      expect(prismaMock.pushSubscription.create).toHaveBeenCalledWith({
+        data: {
           address: 'GUSER123',
           endpoint: 'https://push.example.com/endpoint',
           p256dh: 'p256dh-key',
@@ -351,6 +357,98 @@ describe('NotificationService', () => {
           userAgent: 'Mozilla/5.0',
         },
       });
+      expect(prismaMock.pushSubscription.upsert).not.toHaveBeenCalled();
+    });
+
+    it('refreshes keys when the endpoint already belongs to the caller', async () => {
+      prismaMock.pushSubscription.findUnique.mockResolvedValue({
+        id: 'sub-1',
+        address: 'GUSER123',
+        endpoint: 'https://push.example.com/endpoint',
+        p256dh: 'old',
+        auth: 'old',
+        userAgent: null,
+      });
+      prismaMock.pushSubscription.updateMany.mockResolvedValue({ count: 1 });
+
+      const service = new NotificationService();
+      const result = await service.subscribeWebPush(subscribeInput);
+
+      expect(prismaMock.pushSubscription.updateMany).toHaveBeenCalledWith({
+        where: { endpoint: 'https://push.example.com/endpoint', address: 'GUSER123' },
+        data: { p256dh: 'p256dh-key', auth: 'auth-key', userAgent: 'Mozilla/5.0' },
+      });
+      expect(result).toEqual(expect.objectContaining({ address: 'GUSER123', p256dh: 'p256dh-key' }));
+      expect(prismaMock.pushSubscription.create).not.toHaveBeenCalled();
+    });
+
+    // #1992: a wallet that learns another wallet's endpoint must not be able
+    // to re-point it at itself.
+    it('rejects an endpoint owned by another wallet without mutating it', async () => {
+      prismaMock.pushSubscription.findUnique.mockResolvedValue({
+        id: 'sub-victim',
+        address: 'GVICTIM',
+        endpoint: 'https://push.example.com/endpoint',
+        p256dh: 'victim-p256dh',
+        auth: 'victim-auth',
+        userAgent: null,
+      });
+
+      const service = new NotificationService();
+      await expect(
+        service.subscribeWebPush({ ...subscribeInput, address: 'GATTACKER' }),
+      ).rejects.toMatchObject({ statusCode: 409, code: 'CONFLICT' });
+
+      expect(prismaMock.pushSubscription.updateMany).not.toHaveBeenCalled();
+      expect(prismaMock.pushSubscription.upsert).not.toHaveBeenCalled();
+      expect(prismaMock.pushSubscription.create).not.toHaveBeenCalled();
+      expect(prismaMock.pushSubscription.deleteMany).not.toHaveBeenCalled();
+    });
+
+    it('rejects when ownership changes between the read and the update', async () => {
+      prismaMock.pushSubscription.findUnique.mockResolvedValue({
+        id: 'sub-1',
+        address: 'GUSER123',
+        endpoint: 'https://push.example.com/endpoint',
+      });
+      prismaMock.pushSubscription.updateMany.mockResolvedValue({ count: 0 });
+
+      const service = new NotificationService();
+      await expect(service.subscribeWebPush(subscribeInput)).rejects.toMatchObject({
+        statusCode: 409,
+      });
+    });
+
+    it('maps a concurrent insert of the same endpoint to 409', async () => {
+      prismaMock.pushSubscription.findUnique.mockResolvedValue(null);
+      prismaMock.pushSubscription.create.mockRejectedValue(
+        Object.assign(new Error('Unique constraint failed'), { code: 'P2002' }),
+      );
+
+      const service = new NotificationService();
+      await expect(service.subscribeWebPush(subscribeInput)).rejects.toMatchObject({
+        statusCode: 409,
+        code: 'CONFLICT',
+      });
+    });
+
+    it.each([
+      ['http endpoint', { endpoint: 'http://push.example.com/endpoint' }],
+      ['non-URL endpoint', { endpoint: 'not a url' }],
+      ['javascript: endpoint', { endpoint: 'javascript:alert(1)' }],
+      ['missing endpoint', { endpoint: undefined }],
+      ['empty p256dh', { keys: { p256dh: '', auth: 'auth-key' } }],
+      ['blank auth', { keys: { p256dh: 'p256dh-key', auth: '   ' } }],
+      ['non-string auth', { keys: { p256dh: 'p256dh-key', auth: 123 } }],
+      ['missing keys', { keys: undefined }],
+    ])('rejects a subscription with %s before touching the database', async (_label, patch) => {
+      const service = new NotificationService();
+      await expect(
+        service.subscribeWebPush({ ...subscribeInput, ...patch } as never),
+      ).rejects.toMatchObject({ statusCode: 400, code: 'BAD_REQUEST' });
+
+      expect(prismaMock.pushSubscription.findUnique).not.toHaveBeenCalled();
+      expect(prismaMock.pushSubscription.create).not.toHaveBeenCalled();
     });
 
     it('unsubscribes web push endpoint', async () => {
@@ -391,23 +489,26 @@ describe('NotificationService', () => {
       expect(second.code).not.toBe(result.code);
     });
 
-    it('links telegram when code is valid', async () => {
-      prismaMock.linkCode.findUnique.mockResolvedValue({
-        code: 'VALID1',
-        address: 'GUSER123',
-        usedAt: null,
-        expiresAt: new Date(Date.now() + 60_000),
-      });
-      prismaMock.linkCode.update.mockResolvedValue({});
+    it('links telegram when the code is valid and owned by the caller', async () => {
+      prismaMock.linkCode.updateMany.mockResolvedValue({ count: 1 });
       prismaMock.notificationChannel.upsert.mockResolvedValue({});
 
       const service = new NotificationService();
-      await service.linkTelegram('VALID1', 'chat_999');
+      await service.linkTelegram('VALID1', 'chat_999', 'GUSER123');
 
-      expect(prismaMock.linkCode.update).toHaveBeenCalledWith({
-        where: { code: 'VALID1' },
+      // #1993: consumption is one conditional update scoped to the caller's
+      // wallet, unused codes and unexpired codes, inside a transaction.
+      expect(prismaMock.$transaction).toHaveBeenCalledTimes(1);
+      expect(prismaMock.linkCode.updateMany).toHaveBeenCalledWith({
+        where: {
+          code: 'VALID1',
+          address: 'GUSER123',
+          usedAt: null,
+          expiresAt: { gt: expect.any(Date) },
+        },
         data: { usedAt: expect.any(Date) },
       });
+      expect(prismaMock.linkCode.update).not.toHaveBeenCalled();
       expect(prismaMock.notificationChannel.upsert).toHaveBeenCalledWith({
         where: { address: 'GUSER123' },
         update: { telegramChatId: 'chat_999' },
@@ -415,18 +516,40 @@ describe('NotificationService', () => {
       });
     });
 
-    it('rejects linking telegram when code is invalid or expired', async () => {
-      prismaMock.linkCode.findUnique.mockResolvedValue({
-        code: 'EXPIRED',
-        address: 'GUSER123',
-        usedAt: null,
-        expiresAt: new Date(Date.now() - 60_000),
-      });
+    it('rejects linking telegram when the code is invalid, used, expired or another wallet\'s', async () => {
+      // Each of those cases matches no row in the conditional update.
+      prismaMock.linkCode.updateMany.mockResolvedValue({ count: 0 });
 
       const service = new NotificationService();
-      await expect(service.linkTelegram('EXPIRED', 'chat_999')).rejects.toThrow(
-        'Link code is invalid or expired',
+      await expect(service.linkTelegram('EXPIRED', 'chat_999', 'GUSER123')).rejects.toMatchObject({
+        statusCode: 400,
+        message: 'Link code is invalid or expired',
+      });
+      expect(prismaMock.notificationChannel.upsert).not.toHaveBeenCalled();
+    });
+
+    it('lets only one of several concurrent calls with the same code succeed', async () => {
+      // Emulate the database: the first update to match `usedAt: null` wins
+      // and marks the code used; every later one matches nothing.
+      let used = false;
+      prismaMock.linkCode.updateMany.mockImplementation(async () => {
+        await Promise.resolve();
+        if (used) return { count: 0 };
+        used = true;
+        return { count: 1 };
+      });
+      prismaMock.notificationChannel.upsert.mockResolvedValue({});
+
+      const service = new NotificationService();
+      const results = await Promise.allSettled(
+        Array.from({ length: 5 }, (_, i) =>
+          service.linkTelegram('RACE01', `chat_${i}`, 'GUSER123'),
+        ),
       );
+
+      expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+      expect(results.filter((r) => r.status === 'rejected')).toHaveLength(4);
+      expect(prismaMock.notificationChannel.upsert).toHaveBeenCalledTimes(1);
     });
 
     it('sets discord webhook for valid url', async () => {
