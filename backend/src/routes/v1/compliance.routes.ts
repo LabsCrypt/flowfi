@@ -1,7 +1,8 @@
 import { Router } from 'express';
 import { z } from 'zod';
+import { StrKey } from '@stellar/stellar-sdk';
 import { requireAuth } from '../../middleware/auth.js';
-import { complianceService } from '../../services/compliance.service.js';
+import { complianceService, verifyKycAttestationProof } from '../../services/compliance.service.js';
 import { getComplianceConfig } from '../../config/compliance.config.js';
 import type { AuthenticatedRequest } from '../../types/auth.types.js';
 import { sendApiError } from '../../lib/api-error.js';
@@ -49,7 +50,7 @@ const sep9FieldsSchema = z
   });
 
 const kycAttestationSchema = z.object({
-  subjectAddress: z.string().min(1, 'subjectAddress is required'),
+  subjectAddress: z.string().refine(StrKey.isValidEd25519PublicKey, 'A valid Stellar public key is required'),
   organization: z.string().min(1).optional(),
   proof: z.string().min(1, 'proof is required'),
   proofType: z.enum(['ed25519', 'secp256k1', 'stellar-signature']).optional(),
@@ -57,7 +58,7 @@ const kycAttestationSchema = z.object({
 });
 
 const screenBodySchema = z.object({
-  address: z.string().min(1, 'address is required'),
+  address: z.string().refine(StrKey.isValidEd25519PublicKey, 'A valid Stellar public key is required'),
 });
 
 /**
@@ -117,8 +118,22 @@ router.post('/kyc-attestation', requireAuth, async (req, res) => {
       return sendApiError(res, 400, 'VALIDATION_ERROR', message, parsed.error.issues);
     }
 
-    const organization =
-      parsed.data.organization ?? (req as AuthenticatedRequest).user.publicKey;
+    const organization = (req as AuthenticatedRequest).user.publicKey;
+    if (parsed.data.organization && parsed.data.organization !== organization) {
+      return sendApiError(res, 400, 'VALIDATION_ERROR', 'organization must match the authenticated wallet');
+    }
+
+    if (
+      (parsed.data.proofType === 'ed25519' || parsed.data.proofType === 'stellar-signature') &&
+      !verifyKycAttestationProof({
+        organization,
+        subjectAddress: parsed.data.subjectAddress,
+        sep9Fields: parsed.data.fields,
+        proof: parsed.data.proof,
+      })
+    ) {
+      return sendApiError(res, 400, 'VALIDATION_ERROR', 'Invalid attestation signature');
+    }
 
     const attestation = await complianceService.submitKycAttestation({
       organization,

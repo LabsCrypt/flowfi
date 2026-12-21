@@ -147,6 +147,12 @@ export function getSentinelConfig(): SentinelConfig {
   const slackWebhookUrl = readOptionalEnv('SENTINEL_SLACK_WEBHOOK_URL');
   const discordWebhookUrl = readOptionalEnv('SENTINEL_DISCORD_WEBHOOK_URL');
   const pagerDutyRoutingKey = readOptionalEnv('SENTINEL_PAGERDUTY_ROUTING_KEY');
+  const proposalSecret = readOptionalEnv('SENTINEL_PROPOSAL_SECRET');
+  const isProduction = process.env.NODE_ENV === 'production';
+
+  if (isProduction && !proposalSecret) {
+    throw new Error('SENTINEL_PROPOSAL_SECRET is required in production');
+  }
 
   return {
     enabled: readBooleanEnv('SENTINEL_ENABLED', true),
@@ -197,7 +203,7 @@ export function getSentinelConfig(): SentinelConfig {
     ...(discordWebhookUrl ? { discordWebhookUrl } : {}),
     ...(pagerDutyRoutingKey ? { pagerDutyRoutingKey } : {}),
     proposalSecret:
-      readOptionalEnv('SENTINEL_PROPOSAL_SECRET') ??
+      proposalSecret ??
       readOptionalEnv('JWT_SECRET') ??
       'flowfi-sentinel-dev-secret',
   };
@@ -325,8 +331,8 @@ export class SentinelService {
   private readonly now: () => number;
   private readonly incidents: SentinelIncident[] = [];
   private readonly cooldowns = new Map<string, number>();
-  /** Every tracker key touched this process, so `reset()` can clear them all. */
-  private readonly trackedKeys = new Set<string>();
+  /** Tracker keys touched recently, retained so `reset()` can clear them. */
+  private readonly trackedKeys = new Map<string, number>();
 
   constructor(
     config: SentinelConfig = getSentinelConfig(),
@@ -338,8 +344,9 @@ export class SentinelService {
     this.now = deps.now ?? (() => Date.now());
   }
 
-  private registerKey(key: string): string {
-    this.trackedKeys.add(key);
+  private async registerKey(key: string, now: number): Promise<string> {
+    await this.prune(now);
+    this.trackedKeys.set(key, now);
     return key;
   }
 
@@ -362,7 +369,7 @@ export class SentinelService {
     const detected: SentinelIncident[] = [];
 
     // 1) Per-wallet withdrawal velocity (count + volume).
-    const walletKey = this.registerKey(`wallet_withdrawal_rate:${input.address}`);
+    const walletKey = await this.registerKey(`wallet_withdrawal_rate:${input.address}`, now);
     await this.tracker.add(walletKey, input.txHash, weight, now);
     const window = await this.tracker.snapshot(
       walletKey,
@@ -407,7 +414,7 @@ export class SentinelService {
     }
 
     // 2) Rapid multi-stream drain by a single address.
-    const streamKey = this.registerKey(`wallet_withdrawal_streams:${input.address}`);
+    const streamKey = await this.registerKey(`wallet_withdrawal_streams:${input.address}`, now);
     const streamWindowMs =
       this.config.multiStreamWindowLedgers * LEDGER_MS;
     await this.tracker.add(streamKey, input.streamId, 1, now);
@@ -470,7 +477,7 @@ export class SentinelService {
 
     // 4) Token-wide velocity spike (catches distributed drains across many
     //    compromised wallets that individually stay under the per-wallet bar).
-    const tokenKey = this.registerKey(`token_withdrawal_rate:${input.token}`);
+    const tokenKey = await this.registerKey(`token_withdrawal_rate:${input.token}`, now);
     await this.tracker.add(tokenKey, input.txHash, weight, now);
     const tokenWindow = await this.tracker.snapshot(
       tokenKey,
@@ -527,7 +534,7 @@ export class SentinelService {
     const now = input.now ?? this.now();
     const detected: SentinelIncident[] = [];
 
-    const tokenKey = this.registerKey(`stream_creation_spike:${input.token}`);
+    const tokenKey = await this.registerKey(`stream_creation_spike:${input.token}`, now);
     await this.tracker.add(tokenKey, input.streamId, 1, now);
     const created = await this.tracker.distinct(
       tokenKey,
@@ -560,7 +567,7 @@ export class SentinelService {
 
     if (input.runwaySeconds < this.config.zeroRunwayMaxSeconds) {
       await this.tracker.add(
-        this.registerKey('zero_runway_creations'),
+        await this.registerKey('zero_runway_creations', now),
         input.streamId,
         1,
         now,
@@ -739,7 +746,7 @@ export class SentinelService {
     }
 
     if (accepted.length > 0) {
-      this.prune(now);
+      await this.prune(now);
       setSentinelThreatScore(this.getThreatScore(now).score);
     }
 
@@ -755,7 +762,7 @@ export class SentinelService {
     ].join('|');
   }
 
-  private prune(now: number): void {
+  private async prune(now: number): Promise<void> {
     const cutoff = now - this.config.retentionMs;
     while (this.incidents.length > 0) {
       const oldest = this.incidents[this.incidents.length - 1];
@@ -771,6 +778,13 @@ export class SentinelService {
     const cooldownCutoff = now - this.config.alertCooldownMs;
     for (const [key, at] of this.cooldowns) {
       if (at < cooldownCutoff) this.cooldowns.delete(key);
+    }
+    const trackedKeyCutoff = now - this.config.retentionMs;
+    for (const [key, at] of this.trackedKeys) {
+      if (at < trackedKeyCutoff) {
+        await this.tracker.clear(key);
+        this.trackedKeys.delete(key);
+      }
     }
   }
 
@@ -1076,7 +1090,7 @@ export class SentinelService {
     this.incidents.length = 0;
     this.cooldowns.clear();
     setSentinelThreatScore(0);
-    for (const key of this.trackedKeys) {
+    for (const key of this.trackedKeys.keys()) {
       await this.tracker.clear(key);
     }
     this.trackedKeys.clear();

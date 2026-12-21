@@ -109,6 +109,22 @@ describe('GET /metrics', () => {
       expect(res.status).toBe(200);
     });
 
+    it('reads access-control environment after the router has been imported', async () => {
+      delete process.env.METRICS_BEARER_TOKEN;
+      process.env.NODE_ENV = 'test';
+      const app = await mountMetricsApp();
+
+      process.env.METRICS_BEARER_TOKEN = 'late-configured-token';
+      process.env.NODE_ENV = 'production';
+      const denied = await request(app).get('/metrics');
+      const allowed = await request(app)
+        .get('/metrics')
+        .set('Authorization', 'Bearer late-configured-token');
+
+      expect(denied.status).toBe(403);
+      expect(allowed.status).toBe(200);
+    });
+
     it('does not echo the expected token in the denial body', async () => {
       const res = await request(await mountMetricsApp()).get('/metrics');
       expect(res.text).not.toContain('s3cret-scraper-token');

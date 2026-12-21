@@ -30,6 +30,11 @@ export async function startWorkers(): Promise<void> {
 
   // Start idempotency key retention worker (Issue #1495)
   idempotencyPruneWorkerTimer = startIdempotencyPruneWorker();
+
+  // Start push/Telegram/Discord runway notifications (Issue #2007). This is a
+  // different delivery channel from the SSE/webhook alerts sent by the stream
+  // runway worker above, so the two do not duplicate each other.
+  notificationBotWorker.start();
 }
 
 export function stopWorkers(): void {

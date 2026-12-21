@@ -16,6 +16,13 @@ vi.mock('../src/workers/soroban-event-worker.js', () => ({
   },
 }));
 
+vi.mock('../src/workers/notification-bot.worker.js', () => ({
+  notificationBotWorker: {
+    start: vi.fn(),
+    stop: vi.fn(),
+  },
+}));
+
 vi.mock('../src/workers/stream-runway-worker.js', () => ({
   startStreamRunwayWorker: vi.fn(() => 123),
   waitForStreamRunwayWorkerDrain: mocks.runwayDrain,
@@ -56,6 +63,7 @@ describe('Workers Index', () => {
   it('should start workers', async () => {
     await startWorkers();
     expect(sorobanEventWorker.start).toHaveBeenCalled();
+    expect(notificationBotWorker.start).toHaveBeenCalledTimes(1);
   });
 
   it('should stop workers', () => {
