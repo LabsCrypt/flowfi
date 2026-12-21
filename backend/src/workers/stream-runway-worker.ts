@@ -8,6 +8,7 @@ import logger from "../logger.js";
 import { claimableAmountService } from "../services/claimable.service.js";
 import { sseService } from "../services/sse.service.js";
 import { dispatchWebhookEvent } from "../services/webhook.service.js";
+import { InFlightTracker } from "../lib/in-flight.js";
 
 /**
  * Streams read per round trip. Large enough that the query count is negligible
@@ -263,6 +264,13 @@ export async function runStreamRunwayCheck(): Promise<void> {
   }
 }
 
+const inFlight = new InFlightTracker();
+
+/** Wait for a runway check that was already running when the timer was stopped. */
+export function waitForStreamRunwayWorkerDrain(): Promise<void> {
+  return inFlight.drain();
+}
+
 /**
  * Start the worker with hourly interval
  */
@@ -270,13 +278,13 @@ export function startStreamRunwayWorker(): NodeJS.Timeout {
   const INTERVAL_MS = 60 * 60 * 1000; // 1 hour
 
   // Run immediately on start
-  runStreamRunwayCheck().catch((error) => {
+  void inFlight.track(runStreamRunwayCheck()).catch((error) => {
     logger.error("[RunwayWorker] Initial run failed:", error);
   });
 
   // Schedule hourly runs
   const timer = setInterval(() => {
-    runStreamRunwayCheck().catch((error) => {
+    void inFlight.track(runStreamRunwayCheck()).catch((error) => {
       logger.error("[RunwayWorker] Scheduled run failed:", error);
     });
   }, INTERVAL_MS);

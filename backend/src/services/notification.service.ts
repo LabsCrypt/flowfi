@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { prisma } from '../lib/prisma.js';
 import logger from '../logger.js';
+import { ApiError } from '../lib/api-error.js';
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 import webpush from 'web-push';
 
@@ -21,6 +22,45 @@ export interface StreamEvent {
 
 const TELEGRAM_API = 'https://api.telegram.org';
 
+function endpointOwnedElsewhere(): ApiError {
+  return new ApiError(
+    409,
+    'CONFLICT',
+    'This push endpoint is already registered to another wallet',
+  );
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+/** Rejects anything that is not an https:// endpoint with both push keys. */
+function assertValidPushSubscription(input: {
+  endpoint: unknown;
+  keys?: unknown;
+}): void {
+  let url: URL | null = null;
+  if (typeof input.endpoint === 'string') {
+    try {
+      url = new URL(input.endpoint);
+    } catch {
+      url = null;
+    }
+  }
+  if (!url || url.protocol !== 'https:') {
+    throw new ApiError(400, 'BAD_REQUEST', 'endpoint must be a valid https:// URL');
+  }
+
+  const keys = input.keys as { p256dh?: unknown; auth?: unknown } | undefined;
+  if (!keys || !isNonEmptyString(keys.p256dh) || !isNonEmptyString(keys.auth)) {
+    throw new ApiError(
+      400,
+      'BAD_REQUEST',
+      'keys.p256dh and keys.auth must be non-empty strings',
+    );
+  }
+}
+
 export class NotificationService {
   private vapidReady = false;
 
@@ -38,24 +78,50 @@ export class NotificationService {
     address: string;
     endpoint: string;
     keys: { p256dh: string; auth: string };
-    userAgent?: string;
+    userAgent?: string | undefined;
   }) {
-    return prisma.pushSubscription.upsert({
+    assertValidPushSubscription(input);
+
+    const fields = {
+      p256dh: input.keys.p256dh,
+      auth: input.keys.auth,
+      userAgent: input.userAgent ?? null,
+    };
+
+    // An endpoint is globally unique, so it can belong to one wallet only.
+    // Upserting on `endpoint` alone used to rewrite `address`, which let any
+    // authenticated wallet that learned a victim's endpoint take over (and
+    // silence) the victim's push notifications (#1992). The existing record is
+    // now only updated when it already belongs to the caller.
+    const existing = await prisma.pushSubscription.findUnique({
       where: { endpoint: input.endpoint },
-      update: {
-        address: input.address,
-        p256dh: input.keys.p256dh,
-        auth: input.keys.auth,
-        userAgent: input.userAgent ?? null,
-      },
-      create: {
-        address: input.address,
-        endpoint: input.endpoint,
-        p256dh: input.keys.p256dh,
-        auth: input.keys.auth,
-        userAgent: input.userAgent ?? null,
-      },
     });
+
+    if (existing) {
+      if (existing.address !== input.address) {
+        throw endpointOwnedElsewhere();
+      }
+      // Scoped to the caller's address so a concurrent ownership change can
+      // never be overwritten.
+      const { count } = await prisma.pushSubscription.updateMany({
+        where: { endpoint: input.endpoint, address: input.address },
+        data: fields,
+      });
+      if (count !== 1) throw endpointOwnedElsewhere();
+      return { ...existing, ...fields };
+    }
+
+    try {
+      return await prisma.pushSubscription.create({
+        data: { address: input.address, endpoint: input.endpoint, ...fields },
+      });
+    } catch (err) {
+      // Another wallet registered the endpoint between our read and insert.
+      if ((err as { code?: unknown })?.code === 'P2002') {
+        throw endpointOwnedElsewhere();
+      }
+      throw err;
+    }
   }
 
   async unsubscribeWebPush(address: string, endpoint: string) {
@@ -73,16 +139,36 @@ export class NotificationService {
     return prisma.linkCode.create({ data: { code, address, expiresAt } });
   }
 
-  async linkTelegram(code: string, chatId: string) {
-    const record = await prisma.linkCode.findUnique({ where: { code } });
-    if (!record || record.usedAt || record.expiresAt < new Date()) {
-      throw new Error('Link code is invalid or expired');
-    }
-    await prisma.linkCode.update({ where: { code }, data: { usedAt: new Date() } });
-    return prisma.notificationChannel.upsert({
-      where: { address: record.address },
-      update: { telegramChatId: chatId },
-      create: { address: record.address, telegramChatId: chatId },
+  /**
+   * Attaches a Telegram chat to the wallet that owns `code`.
+   *
+   * `expectedAddress` is the authenticated wallet: a code minted for another
+   * wallet is refused (#1993). Consuming the code is a single conditional
+   * update, so two concurrent calls with the same code cannot both succeed:
+   * only the one whose update matched `usedAt: null` goes on to link the chat.
+   */
+  async linkTelegram(code: string, chatId: string, expectedAddress: string) {
+    const now = new Date();
+    return prisma.$transaction(async (tx) => {
+      const { count } = await tx.linkCode.updateMany({
+        where: {
+          code,
+          address: expectedAddress,
+          usedAt: null,
+          expiresAt: { gt: now },
+        },
+        data: { usedAt: now },
+      });
+      // One message for every failure, so the endpoint does not reveal
+      // whether a code exists for some other wallet.
+      if (count !== 1) {
+        throw new ApiError(400, 'BAD_REQUEST', 'Link code is invalid or expired');
+      }
+      return tx.notificationChannel.upsert({
+        where: { address: expectedAddress },
+        update: { telegramChatId: chatId },
+        create: { address: expectedAddress, telegramChatId: chatId },
+      });
     });
   }
 

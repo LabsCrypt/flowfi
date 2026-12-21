@@ -9,6 +9,7 @@ interface Stream {
   sender: string;
   recipient: string;
   tokenSymbol: string;
+  /** Flow rate in token units per second (already scaled from stroops via `toTokenAmount`). */
   ratePerSecond: number;
   depositedAmount: string;
   withdrawnAmount: string;
