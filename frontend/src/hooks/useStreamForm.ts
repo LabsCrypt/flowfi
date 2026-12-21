@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import {
   validateStreamForm,
   getSpendableBalance,
@@ -387,21 +387,37 @@ export function useStreamForm(
   }, [formData, enableDraftPersistence, draftStorageKey]);
 
   // ── Template state ──────────────────────────────────────────────────────
-  const [customTemplates, setCustomTemplates] = useState<StreamTemplate[]>([]);
+  const [customTemplates, setCustomTemplates] = useState<StreamTemplate[]>(() =>
+    loadCustomTemplates(templateStorageKey),
+  );
   const [selectedTemplateId, setSelectedTemplateId] = useState<string | null>(
     null,
   );
+  const loadedTemplateKeyRef = useRef<string>(templateStorageKey);
+  const isLoadedRef = useRef<boolean>(false);
 
-  // Hydrate from localStorage
+  // Reload from localStorage if templateStorageKey changes after mount
   useEffect(() => {
+    if (loadedTemplateKeyRef.current === templateStorageKey) {
+      return;
+    }
+    isLoadedRef.current = false;
     const timer = setTimeout(() => {
+      loadedTemplateKeyRef.current = templateStorageKey;
       setCustomTemplates(loadCustomTemplates(templateStorageKey));
     }, 0);
     return () => clearTimeout(timer);
   }, [templateStorageKey]);
 
-  // Persist when changed
+  // Persist when changed, skipping initial mount and pending key switches
   useEffect(() => {
+    if (loadedTemplateKeyRef.current !== templateStorageKey) {
+      return;
+    }
+    if (!isLoadedRef.current) {
+      isLoadedRef.current = true;
+      return;
+    }
     persistCustomTemplates(templateStorageKey, customTemplates);
   }, [customTemplates, templateStorageKey]);
 
