@@ -1,5 +1,5 @@
 import { prisma } from '../lib/prisma.js';
-import logger from '../logger.js';
+import { InFlightTracker } from '../lib/in-flight.js';
 import { notificationService } from '../services/notification.service.js';
 
 const POLL_INTERVAL_MS = 60_000;
@@ -15,28 +15,13 @@ export const MAX_WARNED_ENTRIES = 10_000;
 
 export class NotificationBotWorker {
   private timer: ReturnType<typeof setInterval> | null = null;
-  private polling = false;
-  /**
-   * Dedup key -> the stream's endTime (unix seconds) at the time we warned.
-   * Once that endTime is in the past the stream can no longer need a runway
-   * warning, so the entry is dropped. A `Map` keeps insertion order, which
-   * makes evicting the oldest entries under the hard cap cheap.
-   */
-  private readonly warned = new Map<string, bigint>();
+  private readonly warned = new Set<string>();
+  private readonly inFlight = new InFlightTracker();
 
   start() {
     if (this.timer) return;
     this.timer = setInterval(() => {
-      // Skip a tick rather than overlap two scans if one runs long.
-      if (this.polling) return;
-      this.polling = true;
-      this.pollRunwayWarnings()
-        .catch((error) => {
-          logger.error('[NotificationBot] runway warning poll failed:', error);
-        })
-        .finally(() => {
-          this.polling = false;
-        });
+      void this.inFlight.track(this.pollRunwayWarnings()).catch(() => undefined);
     }, POLL_INTERVAL_MS);
     // Never keep the process alive just for this timer.
     this.timer.unref?.();
@@ -53,6 +38,10 @@ export class NotificationBotWorker {
   /** Number of remembered warnings — exposed for tests and diagnostics. */
   get warnedCount(): number {
     return this.warned.size;
+  }
+
+  waitForDrain(): Promise<void> {
+    return this.inFlight.drain();
   }
 
   async notify(type: string, address: string, data: Record<string, any>): Promise<void> {

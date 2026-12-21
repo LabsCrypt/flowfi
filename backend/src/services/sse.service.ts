@@ -40,6 +40,15 @@ interface SSECapacityCheckResult {
   message?: string;
 }
 
+/** Internal evaluation carries the metric label; it never leaves the service. */
+interface CapacityEvaluation extends SSECapacityCheckResult {
+  reason?: string;
+}
+
+export type AddClientResult =
+  | { allowed: true; clientId: string }
+  | (SSECapacityCheckResult & { allowed: false });
+
 export class SSEService {
   private clients: Map<string, SSEClient> = new Map();
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
@@ -88,22 +97,27 @@ export class SSEService {
     logger.info('[SSEService] Redis pub/sub subscription active.');
   }
 
-  checkCapacity(ip: string, userId?: string): SSECapacityCheckResult {
+  /**
+   * Pure, side-effect-free capacity evaluation. Called immediately before
+   * registration so the check and the insert share one synchronous turn of
+   * the event loop — no `await` can fit between them (issue #2000).
+   */
+  private evaluateCapacity(ip: string, userId?: string): CapacityEvaluation {
     if (this.clients.size >= this.maxConnections) {
-      sseClientsDroppedTotal.inc({ reason: 'capacity' });
       return {
         allowed: false,
         status: 503,
+        reason: 'capacity',
         message: 'SSE capacity reached. Please try again shortly.',
       };
     }
 
     const currentIpConnections = this.ipConnectionCounts.get(ip) ?? 0;
     if (currentIpConnections >= MAX_CONNECTIONS_PER_IP) {
-      sseClientsDroppedTotal.inc({ reason: 'per_ip_limit' });
       return {
         allowed: false,
         status: 429,
+        reason: 'per_ip_limit',
         retryAfterSeconds: RETRY_AFTER_SECONDS,
         message: `Too many SSE connections from this IP. Max ${MAX_CONNECTIONS_PER_IP}.`,
       };
@@ -118,6 +132,7 @@ export class SSEService {
         return {
           allowed: false,
           status: 429,
+          reason: 'per_user_limit',
           retryAfterSeconds: RETRY_AFTER_SECONDS,
           message: `Too many concurrent SSE connections for this user. Max ${MAX_CONNECTIONS_PER_USER}.`,
         };
@@ -127,6 +142,23 @@ export class SSEService {
     return { allowed: true };
   }
 
+  checkCapacity(ip: string, userId?: string): SSECapacityCheckResult {
+    const { reason = 'capacity', ...result } = this.evaluateCapacity(ip, userId);
+    if (!result.allowed) {
+      sseClientsDroppedTotal.inc({ reason });
+    }
+    return result;
+  }
+
+  /**
+   * Atomically evaluate capacity and register the client (issue #2000).
+   *
+   * The controller used to call `checkCapacity()` before an `await` on the DB
+   * and `addClient()` afterwards, so a burst of requests could all observe
+   * free slots and then all register. Doing both here, with no `await` in
+   * between, closes that TOCTOU window. Responses that died during the DB
+   * await are rejected instead of leaking into the client map forever.
+   */
   addClient(
     clientId: string,
     res: Response,
@@ -134,7 +166,27 @@ export class SSEService {
     ip = 'unknown',
     userId?: string,
     sandbox = false,
-  ): void {
+  ): AddClientResult {
+    if (this.isDead(res)) {
+      sseClientsDroppedTotal.inc({ reason: 'dead_client' });
+      return {
+        allowed: false,
+        status: 503,
+        message: 'Client disconnected before the subscription was established',
+      };
+    }
+
+    let capacity = this.evaluateCapacity(ip, userId);
+    if (!capacity.allowed && this.pruneDeadClients() > 0) {
+      // A socket that closed without firing `close` was still holding a slot.
+      capacity = this.evaluateCapacity(ip, userId);
+    }
+    if (!capacity.allowed) {
+      const { reason = 'capacity', ...result } = capacity;
+      sseClientsDroppedTotal.inc({ reason });
+      return result;
+    }
+
     const nextIpCount = (this.ipConnectionCounts.get(ip) ?? 0) + 1;
     this.ipConnectionCounts.set(ip, nextIpCount);
     this.perIpPeakConnections = Math.max(this.perIpPeakConnections, nextIpCount);
@@ -167,6 +219,45 @@ export class SSEService {
     });
 
     this.ensureHeartbeat();
+    return { allowed: true, clientId };
+  }
+
+  /** A socket that ended or was destroyed can no longer receive frames. */
+  private isDead(res: Response): boolean {
+    const candidate = res as Response & { destroyed?: boolean };
+    return (
+      candidate.writableEnded === true ||
+      candidate.destroyed === true ||
+      res.socket?.destroyed === true
+    );
+  }
+
+  /**
+   * Close clients whose socket is already gone. Returns the number reclaimed;
+   * `removeClient` frees their IP/user slots and publishes fresh metrics.
+   */
+  pruneDeadClients(): number {
+    let removed = 0;
+    for (const client of [...this.clients.values()]) {
+      if (this.isDead(client.res)) {
+        this.removeClient(client.id, 'dead-client');
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  /** Public cleanup hook for a registration whose headers could not be sent. */
+  closeClient(clientId: string, reason?: string): void {
+    this.removeClient(clientId, reason);
+  }
+
+  /** End every SSE response so `server.close()` can complete on shutdown. */
+  closeAllClients(): void {
+    for (const client of [...this.clients.values()]) {
+      this.removeClient(client.id, 'shutdown');
+    }
+    this.stopHeartbeat();
   }
 
   /**
