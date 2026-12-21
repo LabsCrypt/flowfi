@@ -2501,6 +2501,9 @@ impl StreamContract {
             }
         }
 
+        // Prune every record keyed by this stream, not just the stream itself:
+        // conditional bookkeeping lives in instance storage and position
+        // metadata in persistent storage, and neither expires on its own.
         remove_stream(&env, stream_id);
         remove_stream_aux(&env, stream_id);
 
