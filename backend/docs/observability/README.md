@@ -107,11 +107,11 @@ spans for domain operations that instrumentation cannot infer:
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP/HTTP traces endpoint. Unset → spans are dropped in-process |
 | `OTEL_SERVICE_NAME` | Service name (default `flowfi-backend`) |
 
-The SDK is initialised in `src/lib/otel.ts`, which `src/index.ts` imports first:
-the auto-instrumentations patch `http`, `express` and `pg` at require time, so
-anything they wrap has to load afterwards. That file also calls `dotenv.config()`
-itself, because ES module imports are hoisted past the entrypoint's own
-`dotenv.config()` call.
+The SDK is initialised in `src/lib/otel.ts`, which `src/index.ts` imports before
+`app.ts`: the auto-instrumentations patch `http`, `express` and `pg` at require
+time, so anything they wrap has to load afterwards. Both the entry point and
+this module import `src/config/dotenv.ts` first, so `.env` is populated before
+any module reads `process.env` at load time (issue #1998).
 
 Telemetry never blocks serving: a failed SDK start logs a warning and the
 process continues untraced.
