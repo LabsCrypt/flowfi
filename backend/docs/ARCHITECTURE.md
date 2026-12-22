@@ -1,9 +1,8 @@
 # Backend Architecture
 
 This document is the canonical reference for backend service architecture. It is
-referenced by `backend/src/services/indexerService.ts` and
-`backend/src/services/soroban-indexer.service.ts` as the authoritative source for
-indexer ownership, SSE broadcast flow, and keeper-key authorization.
+referenced by `backend/src/services/indexerService.ts` as the authoritative source
+for indexer ownership, SSE broadcast flow, and keeper-key authorization.
 
 For the full project-wide architecture (event type data flows, pause/resume
 timing, environment variables, and operational runbook) see
@@ -13,30 +12,34 @@ timing, environment variables, and operational runbook) see
 
 ## Indexer Ownership Model
 
-Three files with overlapping names handle indexing and indexer management. Only
-one of them is the source of truth for stream state.
+Two files with overlapping names handle indexing and indexer management. Only
+one of them reads the chain and owns stream state.
 
 | File | Role | Status |
 |------|------|--------|
 | `src/workers/soroban-event-worker.ts` (`SorobanEventWorker`) | **Source-of-truth indexer.** Polls Soroban RPC, decodes XDR events, persists `Stream` / `StreamEvent` rows, advances the `IndexerState` cursor, and broadcasts SSE updates. | **Active / source of truth.** Started by `src/workers/index.ts`. |
-| `src/services/soroban-indexer.service.ts` (`SorobanIndexerService`) | **Legacy indexer being phased out.** A simpler duplicate poller that writes to the same DB rows and races with the worker on the same `Stream` / `StreamEvent` records (issue #801). | **Legacy — do not extend.** Removal tracked with functional consolidation (issue #801). Started directly from `src/index.ts`. |
-| `src/services/indexerService.ts` | **Not an indexer at all.** Admin control-plane helpers (`getIndexerStatus`, `resetIndexer`, `replayFromLedger`) that read/reset the shared `IndexerState` cursor row and trigger the worker's poll loop. | **Active.** Name is misleading; kept alongside the legacy indexer above. |
+| `src/services/indexerService.ts` | **Not an indexer at all.** Admin control-plane helpers (`getIndexerStatus`, `resetIndexer`, `replayFromLedger`) that read/reset the shared `IndexerState` cursor row and trigger the worker's poll loop. | **Active.** Name is misleading; see the naming plan below. |
+
+The former duplicate poller, `src/services/soroban-indexer.service.ts`
+(`SorobanIndexerService`), has been deleted (issue #801), so the worker is now
+the only writer of `Stream` / `StreamEvent` rows.
 
 ### Key Rules
 
 1. **When debugging indexing, read `src/workers/soroban-event-worker.ts`
    first.** It is the only file that persists canonical stream state.
-2. **Do not add new behavior to `soroban-indexer.service.ts`.** It exists only
-   for backwards compatibility while the double-indexer race (issue #801) is
-   consolidated. Mirror any changes in `SorobanEventWorker` instead.
+2. **Do not add a second chain poller.** Indexing changes belong in
+   `SorobanEventWorker`; a parallel poller would reintroduce the race described
+   below.
 3. **`indexerService.ts` is control-plane only** — it never reads the chain; it
    manages the shared cursor and triggers replays.
 
-### The Dual-Indexer Race
+### The Dual-Indexer Race (resolved)
 
-Both `SorobanEventWorker` and `SorobanIndexerService` poll the same Soroban RPC
-for the same contract events and write to the same `Stream` and `StreamEvent`
-rows. Because they run on independent timers, they can race:
+Before #801, both `SorobanEventWorker` and the now-deleted
+`SorobanIndexerService` polled the same Soroban RPC for the same contract events
+and wrote to the same `Stream` and `StreamEvent` rows. Because they ran on
+independent timers, they could race:
 
 - Both may process the same ledger simultaneously.
 - Both write to the same `Stream` row (upsert), so the last writer wins —
@@ -45,18 +48,17 @@ rows. Because they run on independent timers, they can race:
 - `StreamEvent` dedup via `@@unique([transactionHash, eventType])` prevents
   duplicate event rows, but does **not** protect stream state mutations.
 
-**Mitigation:** Do not extend the legacy indexer. The consolidation (issue #801)
-will remove `SorobanIndexerService` entirely.
+**Resolution:** the consolidation (issue #801) removed `SorobanIndexerService`.
+Keep `SorobanEventWorker` as the single poller.
 
 ### Naming Convention Plan
 
-The team convention is kebab-case with a `.service.ts` suffix. Once functional
-consolidation lands:
+The team convention is kebab-case with a `.service.ts` suffix:
 
 | Current Name | Expected Future Name |
 |---|---|
 | `indexerService.ts` | `indexer.service.ts` |
-| `soroban-indexer.service.ts` | *(removed)* |
+| `soroban-indexer.service.ts` | *(removed in #801)* |
 
 ---
 
@@ -141,7 +143,7 @@ for the transaction.
 | Action | Signer | Mechanism |
 |--------|--------|-----------|
 | **Top-up** | Server (custodial) | Backend submits the transaction using `KEEPER_SECRET_KEY`. The frontend sends only the stream ID and amount. |
-| **Cancel** | Sender wallet (non-custodial) | `src/controllers/stream/cancel.ts` submits the cancel server-side, but signs with the caller-supplied `senderSecret` from the request body. It does not use `KEEPER_SECRET_KEY`. |
+| **Cancel** | Sender wallet (non-custodial) | The wallet signs the cancel XDR from `POST /v1/streams/simulate` (`action: "cancel"`); `src/controllers/stream/cancel.ts` receives it as `signedXdr` and broadcasts it with `submitSignedCancel()`. It does not use `KEEPER_SECRET_KEY`, and a body carrying `senderSecret` is rejected (issue #1845). |
 | **Withdraw** | Wallet (non-custodial) | Frontend builds and signs the transaction via the connected wallet (Freighter). The backend simulate endpoint exists for fee estimation only. |
 | **Pause / Resume** | Wallet (non-custodial) | Same as withdraw — frontend-signed. Backend simulate endpoints exist for fee estimation but do not submit. |
 | **Create stream** | Wallet (non-custodial) | Frontend signs via wallet and submits directly to the Soroban RPC. |
@@ -157,8 +159,8 @@ for the transaction.
 - If `KEEPER_SECRET_KEY` is not configured, `topUpStream` throws
   `'KEEPER_SECRET_KEY not configured'` and the request returns HTTP 500.
 - The cancel endpoint (`src/controllers/stream/cancel.ts`) does **not** read
-  `KEEPER_SECRET_KEY`. It requires `senderSecret` in the request body and signs
-  the cancel transaction with the sender's own key.
+  `KEEPER_SECRET_KEY` or any other secret. It requires the wallet-signed
+  `signedXdr` in the request body and only broadcasts it.
 
 ### Security Boundary
 
