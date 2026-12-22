@@ -2,7 +2,7 @@
   "info": {
     "_postman_id": "7f3e2a1b-4c5d-6e7f-8a9b-0c1d2e3f4a5b",
     "name": "FlowFi API",
-    "description": "Complete API collection for FlowFi — real-time payment streaming on Stellar.\n\n**Before you start:**\n1. Import one of the environment files from the same folder:\n   - `local.postman_environment.json` — Docker / manual local setup (port 3001)\n   - `test.postman_environment.json` — shared test deployment\n2. Select the imported environment from the top-right dropdown.\n3. Send requests. Variables like `{{baseUrl}}`, `{{senderPublicKey}}`, etc. are resolved automatically.\n\n**Sandbox mode:** Add `X-Sandbox-Mode: true` header or `?sandbox=true` to any request.\n**Swagger UI** (local): http://localhost:3001/api-docs\n**OpenAPI JSON** (local): http://localhost:3001/api-docs.json",
+    "description": "Complete API collection for FlowFi — real-time payment streaming on Stellar.\n\n**Before you start:**\n1. Import one of the environment files from the same folder:\n   - `local.postman_environment.json` — Docker / manual local setup (port 3001)\n   - `test.postman_environment.json` — shared test deployment\n2. Select the imported environment from the top-right dropdown.\n3. Run **Auth → Request challenge**, sign the returned nonce with your wallet (see backend/docs/AUTHENTICATION.md), then run **Auth → Verify challenge**; it stores the JWT in `{{authToken}}`.\n4. Send requests. Variables like `{{baseUrl}}`, `{{senderPublicKey}}`, etc. are resolved automatically.\n\n**Sandbox mode:** Add `X-Sandbox-Mode: true` header or `?sandbox=true` to any request.\n**Swagger UI** (local): http://localhost:3001/api-docs\n**OpenAPI JSON** (local): http://localhost:3001/api-docs.json",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "variable": [
@@ -14,6 +14,63 @@
     }
   ],
   "item": [
+    {
+      "name": "Auth",
+      "description": "Wallet sign-in. Request a nonce, sign it in a manage_data transaction with the wallet, and exchange the signed envelope for a JWT. Send the JWT as `Authorization: Bearer {{authToken}}`.",
+      "item": [
+        {
+          "name": "Request challenge",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"publicKey\": \"{{senderPublicKey}}\"\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/auth/challenge",
+              "host": ["{{baseUrl}}"],
+              "path": ["v1", "auth", "challenge"]
+            },
+            "description": "Returns `{ nonce, expiresAt }`. The nonce is valid for 60 seconds and can be used once."
+          },
+          "response": []
+        },
+        {
+          "name": "Verify challenge",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "  pm.environment.set('authToken', pm.response.json().token);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"publicKey\": \"{{senderPublicKey}}\",\n  \"signedTransaction\": \"<base64 envelope signed by publicKey, whose first operation is manage_data carrying the nonce bytes>\"\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/auth/verify",
+              "host": ["{{baseUrl}}"],
+              "path": ["v1", "auth", "verify"]
+            },
+            "description": "Exchanges the signed challenge for `{ token, expiresIn }` (a JWT valid for one hour) and saves the token to `authToken`."
+          },
+          "response": []
+        }
+      ]
+    },
     {
       "name": "Health",
       "description": "Liveness and readiness probes.",
@@ -102,10 +159,13 @@
           "name": "Create stream",
           "request": {
             "method": "POST",
-            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Authorization", "value": "Bearer {{authToken}}" }
+            ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"sender\": \"{{senderPublicKey}}\",\n  \"recipient\": \"{{recipientPublicKey}}\",\n  \"amount\": 10000,\n  \"token\": \"{{tokenAddress}}\",\n  \"startTime\": 1708531200,\n  \"endTime\": 1711209600\n}",
+              "raw": "{\n  \"streamId\": 1,\n  \"sender\": \"{{senderPublicKey}}\",\n  \"recipient\": \"{{recipientPublicKey}}\",\n  \"tokenAddress\": \"{{tokenAddress}}\",\n  \"ratePerSecond\": \"115740\",\n  \"depositedAmount\": \"10000000\",\n  \"startTime\": 1708531200\n}",
               "options": { "raw": { "language": "json" } }
             },
             "url": {
@@ -113,7 +173,7 @@
               "host": ["{{baseUrl}}"],
               "path": ["v1", "streams"]
             },
-            "description": "Creates a new payment stream.\n\n**Required:** `sender`, `recipient`, `amount` (positive), `token`.\n**Optional:** `startTime`, `endTime` (Unix timestamps).\n\nReturns **201 Created** with the stream object. Broadcasts `stream.created` SSE event."
+            "description": "Registers a stream that the sender's wallet has already created on-chain. Requires a JWT; `sender` must match the authenticated wallet.\n\n**Required:** `streamId` (on-chain ID), `sender`, `recipient`, `tokenAddress`, `ratePerSecond` and `depositedAmount` (i128 as strings), `startTime` (Unix timestamp).\n\nReturns **201 Created** with the stream object. Broadcasts `stream.created` SSE event."
           },
           "response": [
             {
@@ -308,14 +368,20 @@
           "request": {
             "method": "POST",
             "header": [
+              { "key": "Content-Type", "value": "application/json" },
               { "key": "Authorization", "value": "Bearer {{authToken}}" }
             ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"signedXdr\": \"<base64 envelope signed by the sender wallet>\"\n}",
+              "options": { "raw": { "language": "json" } }
+            },
             "url": {
               "raw": "{{baseUrl}}/v1/streams/{{streamId}}/cancel",
               "host": ["{{baseUrl}}"],
               "path": ["v1", "streams", "{{streamId}}", "cancel"]
             },
-            "description": "Cancel an active stream. Only the original sender can cancel. Accrued tokens go to the recipient, remainder is refunded to the sender."
+            "description": "Cancel an active stream. Only the original sender can cancel. Accrued tokens go to the recipient, remainder is refunded to the sender.\n\nGet the unsigned transaction from `POST /v1/streams/simulate` with `action: \"cancel\"`, sign it in the wallet and send it as `signedXdr`. The server never receives a secret key; a body with `senderSecret` is rejected with 400."
           },
           "response": []
         },
@@ -411,7 +477,7 @@
           "request": {
             "method": "GET",
             "header": [
-              { "key": "Authorization", "value": "Bearer {{authToken}}", "description": "Signed Stellar transaction XDR (SEP-10)." }
+              { "key": "Authorization", "value": "Bearer {{authToken}}", "description": "JWT from POST /v1/auth/verify." }
             ],
             "url": {
               "raw": "{{baseUrl}}/v1/users/me",

@@ -224,7 +224,8 @@ stellar contract invoke --id CONTRACT_ID --source YOUR_SECRET_KEY --network http
 
 The FlowFi backend API uses URL-based versioning. All endpoints are prefixed with a version (e.g., `/v1/streams`).
 
-- **Authentication**: [backend/docs/AUTHENTICATION.md](backend/docs/AUTHENTICATION.md)
+- **Authentication**: wallets sign a challenge from `POST /v1/auth/challenge`, exchange it at `POST /v1/auth/verify` for a JWT, and send `Authorization: Bearer <jwt>`. See [backend/docs/AUTHENTICATION.md](backend/docs/AUTHENTICATION.md)
+- **Real-time events (SSE)**: `GET /v1/events/subscribe`
 - **API Versioning Guide**: [backend/docs/API_VERSIONING.md](backend/docs/API_VERSIONING.md)
 - **Deprecation Policy**: [backend/docs/DEPRECATION_POLICY.md](backend/docs/DEPRECATION_POLICY.md)
 - **Sandbox Mode**: [backend/docs/SANDBOX_MODE.md](backend/docs/SANDBOX_MODE.md) - Test without affecting production data
