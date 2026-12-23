@@ -40,7 +40,10 @@ describe('FlowFiClient.batchWithdraw (#1980)', () => {
   it('submits a single atomic batch_withdraw transaction and decodes Vec<(u64, i128)>', async () => {
     const signer = new KeypairSigner(Keypair.random().secret(), NETWORK_PASSPHRASES.testnet);
     const signSpy = vi.spyOn(signer, 'signTransaction').mockResolvedValue('SIGNED_BATCH_XDR');
-    const simulateTransaction = vi.fn(async (xdr: string) => xdr);
+    const simulateTransaction = vi.fn(async (tx: unknown) => ({
+      assembledTx: tx,
+      minResourceFee: '100',
+    }));
     const sendTransaction = vi.fn(async () => ({
       transactionHash: 'batch-tx-hash',
       decodedReturnValue: [
