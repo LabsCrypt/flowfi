@@ -4,6 +4,7 @@ import * as StellarSdk from '@stellar/stellar-sdk';
 import type { AuthenticatedRequest } from '../types/auth.types.js';
 import logger, { auditLog } from '../logger.js';
 import { sendApiError } from '../lib/api-error.js';
+import { getRedisClient, isRedisAvailable } from '../lib/redis.js';
 
 const isProduction = process.env.NODE_ENV === 'production';
 const rawJwtSecret = process.env.JWT_SECRET;
@@ -40,8 +41,28 @@ const STELLAR_NETWORK =
     ? StellarSdk.Networks.PUBLIC
     : StellarSdk.Networks.TESTNET;
 
-// In-memory challenge store: publicKey -> { nonce, expiresAt }
-const challenges = new Map<string, { nonce: string; expiresAt: number }>();
+// ─── Challenge store ────────────────────────────────────────────────────────
+//
+// Challenges live in Redis when it is available so that a challenge issued by
+// one backend instance can be verified by another (#1991). When Redis is not
+// configured or unreachable they fall back to a process-local Map that is
+// capped in size, so a flood of POST /v1/auth/challenge cannot grow memory
+// without bound between sweeps.
+
+type StoredChallenge = { nonce: string; expiresAt: number };
+
+const CHALLENGE_TTL_MS = 60_000; // 60s to sign
+const CHALLENGE_TTL_SECONDS = CHALLENGE_TTL_MS / 1000;
+const CHALLENGE_KEY_PREFIX = 'auth:challenge:';
+const DEFAULT_MAX_IN_MEMORY_CHALLENGES = 10_000;
+
+function resolveMaxInMemoryChallenges(): number {
+  const parsed = Number(process.env.AUTH_CHALLENGE_MAX_ENTRIES);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : DEFAULT_MAX_IN_MEMORY_CHALLENGES;
+}
+
+// In-memory fallback store: publicKey -> { nonce, expiresAt }
+const challenges = new Map<string, StoredChallenge>();
 const DEFAULT_CHALLENGE_SWEEP_INTERVAL_MS = 5 * 60 * 1000;
 let challengeSweepTimer: NodeJS.Timeout | undefined;
 
@@ -71,6 +92,90 @@ export function startChallengeSweep(intervalMs = resolveChallengeSweepIntervalMs
     sweepExpiredChallenges();
   }, intervalMs);
   challengeSweepTimer.unref?.();
+}
+
+/**
+ * Inserts into the in-memory store while keeping it at or below its cap.
+ * Expired entries go first; if the store is still full, the oldest-inserted
+ * entries are evicted (Map iteration order is insertion order).
+ */
+function setInMemoryChallenge(publicKey: string, challenge: StoredChallenge): void {
+  // Re-insert so the entry moves to the end of the insertion order.
+  challenges.delete(publicKey);
+  const max = resolveMaxInMemoryChallenges();
+  if (challenges.size >= max) {
+    sweepExpiredChallenges();
+  }
+  while (challenges.size >= max) {
+    const oldest = challenges.keys().next().value;
+    if (oldest === undefined) break;
+    challenges.delete(oldest);
+  }
+  challenges.set(publicKey, challenge);
+}
+
+function redisForChallenges() {
+  return isRedisAvailable() ? getRedisClient() : null;
+}
+
+async function storeChallenge(publicKey: string, challenge: StoredChallenge): Promise<void> {
+  const redis = redisForChallenges();
+  if (redis) {
+    try {
+      await redis.set(
+        `${CHALLENGE_KEY_PREFIX}${publicKey}`,
+        JSON.stringify(challenge),
+        'EX',
+        CHALLENGE_TTL_SECONDS,
+      );
+      return;
+    } catch (err) {
+      logger.warn('[Auth] Redis challenge write failed; falling back to memory', err);
+    }
+  }
+  setInMemoryChallenge(publicKey, challenge);
+}
+
+function parseStoredChallenge(raw: string | null): StoredChallenge | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<StoredChallenge>;
+    if (typeof parsed.nonce === 'string' && typeof parsed.expiresAt === 'number') {
+      return { nonce: parsed.nonce, expiresAt: parsed.expiresAt };
+    }
+  } catch {
+    // fall through
+  }
+  return null;
+}
+
+async function loadChallenge(publicKey: string): Promise<StoredChallenge | null> {
+  const redis = redisForChallenges();
+  if (redis) {
+    try {
+      const fromRedis = parseStoredChallenge(
+        await redis.get(`${CHALLENGE_KEY_PREFIX}${publicKey}`),
+      );
+      if (fromRedis) return fromRedis;
+    } catch (err) {
+      logger.warn('[Auth] Redis challenge read failed; falling back to memory', err);
+    }
+  }
+  // Also consult memory: a challenge may have been written there while Redis
+  // was briefly unavailable.
+  return challenges.get(publicKey) ?? null;
+}
+
+async function deleteChallenge(publicKey: string): Promise<void> {
+  challenges.delete(publicKey);
+  const redis = redisForChallenges();
+  if (redis) {
+    try {
+      await redis.del(`${CHALLENGE_KEY_PREFIX}${publicKey}`);
+    } catch (err) {
+      logger.warn('[Auth] Redis challenge delete failed', err);
+    }
+  }
 }
 
 export function stopChallengeSweep(): void {
@@ -128,9 +233,36 @@ export function verifyJwt(token: string): { publicKey: string } | null {
       return null;
     }
 
-    // Verify expiration
+    // Verify the header (#1990): only HS256 JWTs are accepted, so a token
+    // that declares another algorithm (e.g. "none") is refused outright even
+    // though the HMAC above already passed.
+    const parsedHeader = JSON.parse(Buffer.from(header, 'base64url').toString());
+    if (
+      !parsedHeader ||
+      typeof parsedHeader !== 'object' ||
+      parsedHeader.alg !== 'HS256' ||
+      parsedHeader.typ !== 'JWT'
+    ) {
+      return null;
+    }
+
     const payload = JSON.parse(Buffer.from(body, 'base64url').toString());
-    if (!payload.exp || payload.exp < Math.floor(Date.now() / 1000)) {
+    if (!payload || typeof payload !== 'object') {
+      return null;
+    }
+
+    // Verify expiration: `exp` must be a finite number, not a string or other
+    // type that would coerce in the comparison below.
+    if (
+      typeof payload.exp !== 'number' ||
+      !Number.isFinite(payload.exp) ||
+      payload.exp < Math.floor(Date.now() / 1000)
+    ) {
+      return null;
+    }
+
+    // The subject is the wallet address every downstream check trusts.
+    if (typeof payload.sub !== 'string' || payload.sub.length === 0) {
       return null;
     }
 
@@ -147,36 +279,44 @@ export function verifyJwt(token: string): { publicKey: string } | null {
 
 // ─── Challenge / Verify handlers ────────────────────────────────────────────
 
-export function issueChallenge(req: Request, res: Response): void {
-  const { publicKey } = req.body as { publicKey?: string };
-  if (!publicKey || !StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
+export async function issueChallenge(req: Request, res: Response): Promise<void> {
+  const { publicKey } = (req.body ?? {}) as { publicKey?: unknown };
+  if (typeof publicKey !== 'string' || !StellarSdk.StrKey.isValidEd25519PublicKey(publicKey)) {
     sendApiError(res, 400, 'BAD_REQUEST', 'Invalid publicKey');
     return;
   }
   const nonce = crypto.randomBytes(32).toString('hex');
-  challenges.set(publicKey, { nonce, expiresAt: Date.now() + 60_000 }); // 60s to sign
-  res.json({ nonce, expiresAt: Date.now() + 60_000 });
+  // Computed once so the response reports exactly what was stored (#1991).
+  const expiresAt = Date.now() + CHALLENGE_TTL_MS;
+  await storeChallenge(publicKey, { nonce, expiresAt });
+  res.json({ nonce, expiresAt });
 }
 
 export const __authChallengeTestUtils = {
   challenges,
+  loadChallenge,
   startChallengeSweep,
   stopChallengeSweep,
   sweepExpiredChallenges,
 };
 
-export function verifyChallenge(req: Request, res: Response): void {
-  const { publicKey, signedTransaction } = req.body as {
-    publicKey?: string;
-    signedTransaction?: string;
+export async function verifyChallenge(req: Request, res: Response): Promise<void> {
+  const { publicKey, signedTransaction } = (req.body ?? {}) as {
+    publicKey?: unknown;
+    signedTransaction?: unknown;
   };
 
-  if (!publicKey || !signedTransaction) {
+  if (
+    typeof publicKey !== 'string' ||
+    publicKey.length === 0 ||
+    typeof signedTransaction !== 'string' ||
+    signedTransaction.length === 0
+  ) {
     sendApiError(res, 400, 'BAD_REQUEST', 'publicKey and signedTransaction required');
     return;
   }
 
-  const challenge = challenges.get(publicKey);
+  const challenge = await loadChallenge(publicKey);
   if (!challenge || challenge.expiresAt < Date.now()) {
     sendApiError(res, 401, 'UNAUTHORIZED', 'Challenge expired or not found');
     return;
@@ -211,7 +351,7 @@ export function verifyChallenge(req: Request, res: Response): void {
       return;
     }
 
-    challenges.delete(publicKey);
+    await deleteChallenge(publicKey);
     auditLog('auth.verify', publicKey);
 
     const now = Math.floor(Date.now() / 1000);

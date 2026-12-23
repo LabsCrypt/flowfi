@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { issueChallenge, verifyChallenge } from '../../middleware/auth.js';
+import { authRateLimiter } from '../../middleware/rate-limiter.middleware.js';
 
 const router = Router();
 
@@ -40,7 +41,7 @@ const router = Router();
  *             schema:
  *               $ref: '#/components/schemas/Error'
  */
-router.post('/challenge', issueChallenge);
+router.post('/challenge', authRateLimiter, issueChallenge);
 
 /**
  * @openapi
@@ -87,6 +88,6 @@ router.post('/challenge', issueChallenge);
  *             schema:
  *               $ref: '#/components/schemas/Error'
  */
-router.post('/verify', verifyChallenge);
+router.post('/verify', authRateLimiter, verifyChallenge);
 
 export default router;

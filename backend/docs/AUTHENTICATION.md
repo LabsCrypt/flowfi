@@ -51,55 +51,66 @@ Authorization: Bearer <jwt>
 
 ```bash
 curl -X GET http://localhost:3001/v1/users/me \
-  -H "Authorization: Bearer AAAAAgAAAAC..."
+  -H "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
 ```
 
-## Transaction Requirements
+The bearer value is always the JWT returned by `POST /v1/auth/verify`, never a
+signed transaction.
 
-The signed transaction must meet these requirements:
+## Challenge Requirements
 
-1. **Source Account**: Must be the user's Stellar public key
-2. **Valid Signature**: Signature must be valid for the source account
-3. **Time Bounds** (optional but recommended): Transaction should include time bounds to prevent replay attacks
-4. **Network**: Must match the configured Stellar network (testnet or mainnet)
+`POST /v1/auth/verify` accepts the signed challenge only when:
 
-## Example: Creating a Signed Transaction (Client Side)
+1. **Fresh challenge**: a challenge for `publicKey` was issued by `POST /v1/auth/challenge` less than 60 seconds ago. Each challenge can be used once.
+2. **Source account**: the transaction source is `publicKey`.
+3. **Nonce**: the first operation is a `manage_data` operation whose value is the challenge `nonce` (the hex string decoded to its 32 raw bytes).
+4. **Signature**: the transaction carries a valid signature from `publicKey`.
+5. **Network**: the envelope is signed for the configured network (`STELLAR_NETWORK`, testnet unless set to `mainnet`).
+
+The transaction is never submitted to the network; it only proves control of the key.
+
+## Example: Signing In (Client Side)
 
 ```javascript
 import * as StellarSdk from '@stellar/stellar-sdk';
 
-// Create a keypair (in real app, this comes from the user's wallet)
-const keypair = StellarSdk.Keypair.fromSecret('S...');
-
-// Get the current network passphrase
+const API = 'http://localhost:3001';
 const networkPassphrase = StellarSdk.Networks.TESTNET;
 
-// Create a simple transaction for authentication
-const account = await server.loadAccount(keypair.publicKey());
-const transaction = new StellarSdk.TransactionBuilder(account, {
-  fee: StellarSdk.BASE_FEE,
-  networkPassphrase,
-})
+// In a real app the wallet (e.g. Freighter) signs; a Keypair is used here for brevity.
+const keypair = StellarSdk.Keypair.fromSecret('S...');
+const publicKey = keypair.publicKey();
+
+// 1. Request a challenge nonce
+const { nonce } = await fetch(`${API}/v1/auth/challenge`, {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ publicKey }),
+}).then((r) => r.json());
+
+// 2. Put the nonce in a manage_data operation and sign it.
+//    The sequence number is irrelevant because the transaction is never submitted.
+const challengeTx = new StellarSdk.TransactionBuilder(
+  new StellarSdk.Account(publicKey, '0'),
+  { fee: StellarSdk.BASE_FEE, networkPassphrase },
+)
   .addOperation(
-    StellarSdk.Operation.manageData({
-      name: 'auth',
-      value: crypto.randomBytes(32), // Random challenge
-    })
+    StellarSdk.Operation.manageData({ name: 'auth', value: Buffer.from(nonce, 'hex') }),
   )
-  .setTimeout(300) // 5 minutes validity
+  .setTimeout(60)
   .build();
+challengeTx.sign(keypair);
 
-// Sign the transaction
-transaction.sign(keypair);
+// 3. Exchange the signed challenge for a JWT (valid for 1 hour)
+const { token } = await fetch(`${API}/v1/auth/verify`, {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ publicKey, signedTransaction: challengeTx.toXDR() }),
+}).then((r) => r.json());
 
-// Encode to XDR for the Bearer token
-const xdr = transaction.toEnvelope().toXDR('base64');
-
-// Use in Authorization header
-const response = await fetch('http://localhost:3001/v1/users/me', {
-  headers: {
-    'Authorization': `Bearer ${xdr}`
-  }
+// 4. Call protected endpoints with the JWT
+const me = await fetch(`${API}/v1/users/me`, {
+  headers: { Authorization: `Bearer ${token}` },
 });
 ```
 
@@ -128,7 +139,7 @@ Every non-2xx response, including the two 401s below, uses the shared error enve
 }
 ```
 
-### 401 Unauthorized - Invalid Signature
+### 401 Unauthorized - Invalid or Expired Token
 
 ```json
 {
@@ -139,12 +150,18 @@ Every non-2xx response, including the two 401s below, uses the shared error enve
 }
 ```
 
+`POST /v1/auth/verify` itself answers `401 UNAUTHORIZED` with one of
+`Challenge expired or not found`, `Transaction source does not match publicKey`,
+`Invalid challenge nonce in transaction`, `Invalid signature` or
+`Invalid signed transaction`.
+
 ## Security Features
 
-1. **Signature Verification**: Cryptographically verifies the transaction was signed by the claimed public key
-2. **Time Bounds**: Supports transaction time bounds to prevent replay attacks
-3. **Network Validation**: Ensures transactions match the configured Stellar network
-4. **No Password Storage**: No sensitive credentials stored on the server
+1. **Signature Verification**: Cryptographically verifies the challenge transaction was signed by the claimed public key
+2. **Single-use, short-lived challenges**: Each nonce expires after 60 seconds and is deleted once verified, preventing replay
+3. **Network Validation**: Ensures the challenge was signed for the configured Stellar network
+4. **Short-lived sessions**: Issued JWTs expire after 1 hour
+5. **No Password Storage**: No sensitive credentials stored on the server
 
 ## Configuration
 
@@ -216,16 +233,23 @@ export const getCurrentUser = async (req: Request, res: Response) => {
 
 ## Testing
 
-Test the middleware with a valid signed transaction:
+Run the flow above against a local backend, or by hand:
 
 ```bash
-# 1. Create a test transaction (use stellar-sdk)
-# 2. Sign it with a test keypair
-# 3. Encode to XDR
-# 4. Send request
+# 1. Get a nonce
+curl -X POST http://localhost:3001/v1/auth/challenge \
+  -H "Content-Type: application/json" \
+  -d '{"publicKey": "G..."}'
 
+# 2. Sign a manage_data transaction carrying the nonce (see the example above),
+#    then exchange it for a JWT
+curl -X POST http://localhost:3001/v1/auth/verify \
+  -H "Content-Type: application/json" \
+  -d '{"publicKey": "G...", "signedTransaction": "<base64 signed envelope>"}'
+
+# 3. Use the returned token
 curl -X GET http://localhost:3001/v1/users/me \
-  -H "Authorization: Bearer <your_signed_transaction_xdr>"
+  -H "Authorization: Bearer <token>"
 ```
 
 ## Related Documentation

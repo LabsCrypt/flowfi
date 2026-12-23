@@ -82,3 +82,19 @@ export const notificationRateLimiter = createRateLimiter({
   message: 'Too many notification requests, please try again later.',
   handler: rateLimitHandler,
 });
+
+/**
+ * Limiter for the wallet sign-in endpoints, POST /v1/auth/challenge and
+ * POST /v1/auth/verify (#1991).
+ *
+ * Each challenge request stores a nonce, so an unthrottled caller could fill
+ * the challenge store, and /verify runs signature checks per request. A real
+ * sign-in needs one call to each, so 20 per minute per IP leaves room for
+ * retries while stopping a script.
+ */
+export const authRateLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  max: 20,
+  message: 'Too many authentication requests, please try again later.',
+  handler: rateLimitHandler,
+});
