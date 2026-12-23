@@ -66,9 +66,8 @@ export async function buildContractCallXdr(args: {
   methodArgs: unknown[];
   baseFeeStroops?: number;
 }): Promise<string> {
-  const { Account, Contract, TransactionBuilder, nativeToScVal } = await import(
-    '@stellar/stellar-sdk'
-  );
+  const sdk = await import('@stellar/stellar-sdk');
+  const { Account, Contract, TransactionBuilder } = sdk;
 
   const { sourceAccount, contractId, networkPassphrase, method, methodArgs, baseFeeStroops } = args;
 
@@ -79,7 +78,7 @@ export async function buildContractCallXdr(args: {
   const source = new Account(sourceAccount, '0');
   const contract = new Contract(contractId);
 
-  const encodedArgs = encodeMethodArgs(method, methodArgs, { nativeToScVal });
+  const encodedArgs = encodeMethodArgs(method, methodArgs, sdk as unknown as ScValCodecs);
 
   const op = (contract as any).call(method, ...(encodedArgs as any[]));
   const tx = new TransactionBuilder(source, {
@@ -93,42 +92,87 @@ export async function buildContractCallXdr(args: {
   return tx.toXDR();
 }
 
-/** Encode high-level JS args into ScVals per contract method. */
-function encodeMethodArgs(
+/** The subset of `@stellar/stellar-sdk` used to encode contract arguments. */
+export interface ScValCodecs {
+  nativeToScVal: (value: unknown, opts?: { type?: unknown }) => unknown;
+  Address: new (address: string) => { toScVal(): unknown };
+  xdr: { ScVal: { scvVec(values: unknown[]): unknown } & (abstract new (...args: never[]) => unknown) };
+}
+
+type ArgKind = 'address' | 'i128' | 'u64' | 'vec<u64>';
+
+/**
+ * Argument kinds for every `stream_contract` entrypoint, in call order.
+ * Mirrors the Rust signatures in `contracts/stream_contract/src/lib.rs`.
+ */
+const METHOD_ARG_KINDS: Record<string, ArgKind[]> = {
+  create_stream: ['address', 'address', 'address', 'i128', 'u64'],
+  create_stream_with_cliff: ['address', 'address', 'address', 'i128', 'u64', 'u64'],
+  withdraw: ['address', 'u64'],
+  batch_withdraw: ['address', 'vec<u64>'],
+  top_up_stream: ['address', 'u64', 'i128'],
+  cancel_stream: ['address', 'u64'],
+  close_stream: ['address', 'u64'],
+  get_stream: ['u64'],
+  get_claimable_amount: ['u64'],
+};
+
+function isScVal(value: unknown, codecs: ScValCodecs): boolean {
+  const ScVal = codecs.xdr?.ScVal as unknown;
+  return typeof ScVal === 'function' && value instanceof (ScVal as new () => unknown);
+}
+
+function encodeArg(value: unknown, kind: ArgKind, codecs: ScValCodecs): unknown {
+  // Already-encoded values pass through, so callers that pre-encode keep working.
+  if (isScVal(value, codecs)) return value;
+
+  switch (kind) {
+    case 'address':
+      if (typeof value === 'string') return new codecs.Address(value).toScVal();
+      if (value && typeof (value as { toScVal?: unknown }).toScVal === 'function') {
+        return (value as { toScVal(): unknown }).toScVal();
+      }
+      throw new TypeError(`expected a Stellar address string, got ${typeof value}`);
+    case 'vec<u64>':
+      if (!Array.isArray(value)) {
+        throw new TypeError('expected an array of stream ids');
+      }
+      return codecs.xdr.ScVal.scvVec(value.map((id) => encodeArg(id, 'u64', codecs)));
+    default:
+      return codecs.nativeToScVal(value, { type: kind });
+  }
+}
+
+/**
+ * Encode high-level JS args into `xdr.ScVal`s for a `stream_contract` method.
+ *
+ * Addresses (`G...` accounts or `C...` contracts) become `Address` ScVals,
+ * stream ids `u64`, amounts `i128`, and `batch_withdraw` ids a `Vec<u64>`.
+ * Arguments that are already `xdr.ScVal`s are passed through unchanged.
+ * Unknown methods are passed through as-is.
+ */
+export function encodeMethodArgs(
   method: string,
   methodArgs: unknown[],
-  codecs: { nativeToScVal: (v: unknown, opts?: any) => any },
-): any[] {
-  const { nativeToScVal } = codecs;
-  switch (method) {
-    case 'create_stream':
-    case 'create_stream_with_cliff': {
-      const [sender, recipient, token, amount, duration, cliff] = methodArgs as [
-        string,
-        string,
-        string,
-        bigint,
-        number,
-        number?,
-      ];
-      const out: unknown[] = [sender, recipient, token, nativeToScVal(amount, { type: 'i128' }), nativeToScVal(duration, { type: 'u64' })];
-      if (cliff !== undefined) out.push(nativeToScVal(cliff, { type: 'u64' }));
-      return out;
-    }
-    case 'withdraw':
-    case 'cancel_stream':
-    case 'close_stream':
-    case 'top_up_stream':
-    case 'get_stream':
-    case 'get_claimable_amount':
-    case 'batch_withdraw':
-      // Mixed address/u64/i128 args — pass through addresses as-is and let the
-      // caller pre-encode numeric ScVals where needed. Most flows below already
-      // pass ScVals, so this stays forward-compatible.
-      return methodArgs;
-    default:
-      return methodArgs;
+  codecs: ScValCodecs,
+): unknown[] {
+  const kinds = METHOD_ARG_KINDS[method];
+  if (!kinds) return methodArgs;
+
+  if (methodArgs.length !== kinds.length) {
+    throw new Error(
+      `${method}: expected ${kinds.length} arguments, got ${methodArgs.length}`,
+    );
   }
+
+  return methodArgs.map((value, i) => {
+    try {
+      return encodeArg(value, kinds[i]!, codecs);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new Error(`${method}: invalid argument ${i} (${kinds[i]}): ${reason}`);
+    }
+  });
 }
 
 /**
@@ -191,8 +235,6 @@ export async function buildCreateStreamXdr(
     throw new Error('createStream: duration or (startTime and stopTime) must be provided');
   }
 
-  const { nativeToScVal, Address } = await import('@stellar/stellar-sdk');
-  void Address;
   const method = cliffDuration !== undefined ? 'create_stream_with_cliff' : 'create_stream';
   const methodArgs: unknown[] = [
     params.sender,
@@ -202,7 +244,6 @@ export async function buildCreateStreamXdr(
     duration,
     ...(cliffDuration !== undefined ? [cliffDuration] : []),
   ];
-  void nativeToScVal;
   return buildContractCallXdr({
     sourceAccount: build.sourceAccount,
     contractId: build.contractId,
@@ -238,11 +279,10 @@ export async function buildWithdrawXdr(
   recipient: string,
   build: BuildCallArgs,
 ): Promise<string> {
-  const { nativeToScVal } = await import('@stellar/stellar-sdk');
   return buildContractCallXdr({
     ...build,
     method: 'withdraw',
-    methodArgs: [recipient, nativeToScVal(streamId, { type: 'u64' })],
+    methodArgs: [recipient, streamId],
   });
 }
 
@@ -253,15 +293,10 @@ export async function buildTopUpXdr(
   amount: bigint,
   build: BuildCallArgs,
 ): Promise<string> {
-  const { nativeToScVal } = await import('@stellar/stellar-sdk');
   return buildContractCallXdr({
     ...build,
     method: 'top_up_stream',
-    methodArgs: [
-      sender,
-      nativeToScVal(streamId, { type: 'u64' }),
-      nativeToScVal(amount, { type: 'i128' }),
-    ],
+    methodArgs: [sender, streamId, amount],
   });
 }
 
@@ -271,11 +306,10 @@ export async function buildCancelXdr(
   sender: string,
   build: BuildCallArgs,
 ): Promise<string> {
-  const { nativeToScVal } = await import('@stellar/stellar-sdk');
   return buildContractCallXdr({
     ...build,
     method: 'cancel_stream',
-    methodArgs: [sender, nativeToScVal(streamId, { type: 'u64' })],
+    methodArgs: [sender, streamId],
   });
 }
 
@@ -285,11 +319,10 @@ export async function buildCloseXdr(
   caller: string,
   build: BuildCallArgs,
 ): Promise<string> {
-  const { nativeToScVal } = await import('@stellar/stellar-sdk');
   return buildContractCallXdr({
     ...build,
     method: 'close_stream',
-    methodArgs: [caller, nativeToScVal(streamId, { type: 'u64' })],
+    methodArgs: [caller, streamId],
   });
 }
 

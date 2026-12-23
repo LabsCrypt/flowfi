@@ -15,12 +15,15 @@ The frontend connects to the FlowFi backend API and interacts with the Freighter
 
 ## Environment Variables
 
-Create a `.env.local` file with the following variables:
+Copy `.env.example` to `.env.local` (it lists every variable with comments). The minimum for local development is:
 
 ```env
+# Backend origin, without a version prefix: the app appends /v1 itself.
 NEXT_PUBLIC_API_URL=http://localhost:3001
+NEXT_PUBLIC_STELLAR_NETWORK=TESTNET
 NEXT_PUBLIC_NETWORK_PASSPHRASE="Test SDF Network ; September 2015"
-NEXT_PUBLIC_RPC_URL=https://soroban-testnet.stellar.org
+NEXT_PUBLIC_SOROBAN_RPC_URL=https://soroban-testnet.stellar.org
+NEXT_PUBLIC_STREAM_CONTRACT_ID=<deployed stream contract ID>
 ```
 
 ## Scripts

@@ -34,5 +34,7 @@ backend/src/
   lib/                 # prisma, pg pool, redis, metrics
 ```
 
-Run locally with `npm run dev:mvp` in `backend/` — see the repo README for
-database setup.
+Run locally with `npm run dev` in `backend/` — see the repo README for
+database setup. To start Postgres, Redis, the mock Soroban RPC, seed data, the
+backend and the frontend together, run `npm run dev:mock` from the repository
+root.
