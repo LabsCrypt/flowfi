@@ -293,6 +293,46 @@ describe('pollUntil — retries on "not done yet" as well as errors', () => {
   });
 });
 
+describe('option validation', () => {
+  const invalid: Array<[string, Partial<PollRetryOptions>, string]> = [
+    ['negative initialDelayMs', { initialDelayMs: -1 }, 'initialDelayMs must be >= 0'],
+    ['NaN initialDelayMs', { initialDelayMs: Number.NaN }, 'initialDelayMs must be >= 0'],
+    ['backoffFactor below 1', { backoffFactor: 0.5 }, 'backoffFactor must be >= 1'],
+    ['negative maxRetries', { maxRetries: -1 }, 'maxRetries must be >= 0'],
+    ['negative maxDelayMs', { maxDelayMs: -1 }, 'maxDelayMs must be >= 0'],
+  ];
+
+  for (const [label, overrides, message] of invalid) {
+    it(`pollUntil rejects ${label} before polling`, async () => {
+      const { sleep } = fakeSleep();
+      const poll = vi.fn().mockResolvedValue({ status: 'SUCCESS' });
+      await expect(pollUntil(poll, () => true, opts({ sleep, ...overrides }))).rejects.toThrow(
+        message,
+      );
+      expect(poll).not.toHaveBeenCalled();
+    });
+
+    it(`pollTransactionWithRetry rejects ${label} before polling`, async () => {
+      const { sleep } = fakeSleep();
+      const poll = vi.fn().mockResolvedValue({ status: 'SUCCESS' });
+      await expect(
+        pollTransactionWithRetry(poll, () => true, opts({ sleep, ...overrides })),
+      ).rejects.toThrow(message);
+      expect(poll).not.toHaveBeenCalled();
+    });
+  }
+
+  it('accepts boundary values (0 delay, factor 1, 0 retries)', async () => {
+    const { sleep } = fakeSleep();
+    const poll = vi.fn().mockResolvedValue({ status: 'SUCCESS' });
+    const boundary = opts({ sleep, initialDelayMs: 0, backoffFactor: 1, maxRetries: 0, maxDelayMs: 0 });
+    await expect(pollUntil(poll, () => true, boundary)).resolves.toEqual({ status: 'SUCCESS' });
+    await expect(pollTransactionWithRetry(poll, () => true, boundary)).resolves.toEqual({
+      status: 'SUCCESS',
+    });
+  });
+});
+
 describe('jitter', () => {
   it('is bounded to ±10% of the computed delay', async () => {
     const { sleep, delays } = fakeSleep();

@@ -21,6 +21,7 @@ export {
 } from './types.js';
 export {
   buildContractCallXdr,
+  encodeMethodArgs,
   buildCreateStreamXdr,
   buildWithdrawXdr,
   buildBatchWithdrawXdr,
@@ -34,6 +35,7 @@ export {
   DEFAULT_FEE_BUFFER_MULTIPLIER,
   MAX_BATCH_WITHDRAW,
 } from './builder.js';
+export type { ScValCodecs } from './builder.js';
 export {
   CONTRACT_ERRORS,
   parseContractError,

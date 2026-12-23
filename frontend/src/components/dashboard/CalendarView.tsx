@@ -26,7 +26,7 @@ interface CalendarViewProps {
   userPublicKey?: string;
 }
 
-type ViewMode = "month" | "week";
+export type ViewMode = "month" | "week";
 
 export interface CalendarDay {
   date: Date;
@@ -42,10 +42,47 @@ export interface StreamEvent {
 }
 
 /**
- * Builds the 6x7 month grid for `currentDate`, padded with the neighbouring
- * months' days so every month renders the same 42 cells.
+ * Builds the 7-day Sunday–Saturday week grid containing `currentDate`.
  */
-export function buildCalendarDays(currentDate: Date, streams: Stream[]): CalendarDay[] {
+export function buildWeekDays(currentDate: Date, streams: Stream[]): CalendarDay[] {
+  const year = currentDate.getFullYear();
+  const month = currentDate.getMonth();
+  const weekStart = new Date(year, month, currentDate.getDate() - currentDate.getDay());
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+
+  const days: CalendarDay[] = [];
+  for (let offset = 0; offset < 7; offset++) {
+    const date = new Date(
+      weekStart.getFullYear(),
+      weekStart.getMonth(),
+      weekStart.getDate() + offset,
+    );
+    days.push({
+      date,
+      isCurrentMonth: date.getMonth() === month && date.getFullYear() === year,
+      isToday: date.getTime() === today.getTime(),
+      streams: getStreamsForDate(date, streams),
+    });
+  }
+
+  return days;
+}
+
+/**
+ * Builds the calendar grid for `currentDate`:
+ * - `"month"` (default): 6x7 month grid padded with neighbouring months' days (42 cells).
+ * - `"week"`: 7-day Sunday–Saturday week containing `currentDate`.
+ */
+export function buildCalendarDays(
+  currentDate: Date,
+  streams: Stream[],
+  viewMode: ViewMode = "month",
+): CalendarDay[] {
+  if (viewMode === "week") {
+    return buildWeekDays(currentDate, streams);
+  }
+
     const year = currentDate.getFullYear();
     const month = currentDate.getMonth();
     const firstDay = new Date(year, month, 1);
@@ -129,6 +166,25 @@ export function getStreamsForDate(date: Date, streams: Stream[]): StreamEvent[] 
   return events;
 }
 
+/**
+ * Returns Tailwind classes matching the calendar legend:
+ * - Yellow: Start / End events
+ * - Blue: Outgoing active streams
+ * - Green: Incoming active streams
+ */
+export function getEventBadgeClass(
+  event: StreamEvent,
+  userPublicKey?: string,
+): string {
+  if (event.type === "start" || event.type === "end") {
+    return "bg-yellow-500/20 text-yellow-400";
+  }
+  const isOutgoing = Boolean(userPublicKey && event.stream.sender === userPublicKey);
+  return isOutgoing
+    ? "bg-blue-500/20 text-blue-400"
+    : "bg-green-500/20 text-green-400";
+}
+
 export function CalendarView({
   streams,
   selectedToken = "all",
@@ -151,21 +207,53 @@ export function CalendarView({
   // Grid building lives in `buildCalendarDays` so its date math is unit-testable
   // without rendering the component.
   const calendarDays = useMemo(
-    () => buildCalendarDays(currentDate, filteredStreams),
-    [currentDate, filteredStreams],
+    () => buildCalendarDays(currentDate, filteredStreams, viewMode),
+    [currentDate, filteredStreams, viewMode],
   );
 
-  const goToPrevMonth = () => {
+  const goToPrev = () => {
+    if (viewMode === "week") {
+      setCurrentDate(
+        new Date(currentDate.getFullYear(), currentDate.getMonth(), currentDate.getDate() - 7),
+      );
+      return;
+    }
     setCurrentDate(new Date(currentDate.getFullYear(), currentDate.getMonth() - 1, 1));
   };
 
-  const goToNextMonth = () => {
+  const goToNext = () => {
+    if (viewMode === "week") {
+      setCurrentDate(
+        new Date(currentDate.getFullYear(), currentDate.getMonth(), currentDate.getDate() + 7),
+      );
+      return;
+    }
     setCurrentDate(new Date(currentDate.getFullYear(), currentDate.getMonth() + 1, 1));
   };
 
   const goToToday = () => {
     setCurrentDate(new Date());
   };
+
+  const headerLabel = useMemo(() => {
+    if (viewMode === "week" && calendarDays.length === 7) {
+      const start = calendarDays[0]!.date;
+      const end = calendarDays[6]!.date;
+      const sameYear = start.getFullYear() === end.getFullYear();
+      const startLabel = start.toLocaleDateString("default", {
+        month: "short",
+        day: "numeric",
+        ...(sameYear ? {} : { year: "numeric" }),
+      });
+      const endLabel = end.toLocaleDateString("default", {
+        month: "short",
+        day: "numeric",
+        year: "numeric",
+      });
+      return `${startLabel} – ${endLabel}`;
+    }
+    return currentDate.toLocaleString("default", { month: "long", year: "numeric" });
+  }, [viewMode, calendarDays, currentDate]);
 
   const dayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
@@ -174,11 +262,13 @@ export function CalendarView({
       {/* Header */}
       <div className="flex items-center justify-between mb-6">
         <div className="flex items-center gap-3">
-          <CalendarIcon className="h-5 w-5 text-accent" />
+          <CalendarIcon className="h-5 w-5 text-accent" aria-hidden="true" />
           <h3 className="text-lg font-semibold">Stream Calendar</h3>
         </div>
         <div className="flex items-center gap-2">
           <button
+            type="button"
+            aria-pressed={viewMode === "month"}
             onClick={() => setViewMode("month")}
             className={`px-3 py-1.5 text-sm rounded-lg transition-colors ${
               viewMode === "month"
@@ -189,6 +279,8 @@ export function CalendarView({
             Month
           </button>
           <button
+            type="button"
+            aria-pressed={viewMode === "week"}
             onClick={() => setViewMode("week")}
             className={`px-3 py-1.5 text-sm rounded-lg transition-colors ${
               viewMode === "week"
@@ -204,16 +296,17 @@ export function CalendarView({
       {/* Navigation */}
       <div className="flex items-center justify-between mb-4">
         <button
-          onClick={goToPrevMonth}
+          type="button"
+          onClick={goToPrev}
+          aria-label={viewMode === "week" ? "Previous week" : "Previous month"}
           className="p-2 rounded-lg hover:bg-white/5 transition-colors"
         >
-          <ChevronLeft className="h-5 w-5" />
+          <ChevronLeft className="h-5 w-5" aria-hidden="true" />
         </button>
         <div className="flex items-center gap-4">
-          <h4 className="text-lg font-semibold">
-            {currentDate.toLocaleString("default", { month: "long", year: "numeric" })}
-          </h4>
+          <h4 className="text-lg font-semibold">{headerLabel}</h4>
           <button
+            type="button"
             onClick={goToToday}
             className="px-3 py-1 text-sm rounded-lg border border-slate-700 hover:border-accent transition-colors"
           >
@@ -221,10 +314,12 @@ export function CalendarView({
           </button>
         </div>
         <button
-          onClick={goToNextMonth}
+          type="button"
+          onClick={goToNext}
+          aria-label={viewMode === "week" ? "Next week" : "Next month"}
           className="p-2 rounded-lg hover:bg-white/5 transition-colors"
         >
-          <ChevronRight className="h-5 w-5" />
+          <ChevronRight className="h-5 w-5" aria-hidden="true" />
         </button>
       </div>
 
@@ -242,8 +337,9 @@ export function CalendarView({
         {calendarDays.map((day, index) => (
           <div
             key={index}
+            data-calendar-day={`${day.date.getFullYear()}-${day.date.getMonth() + 1}-${day.date.getDate()}`}
             className={`bg-slate-900/30 p-2 min-h-[100px] ${
-              !day.isCurrentMonth ? "opacity-50" : ""
+              viewMode === "month" && !day.isCurrentMonth ? "opacity-50" : ""
             } ${day.isToday ? "ring-1 ring-accent" : ""}`}
           >
             <div className="flex items-center justify-between mb-2">
@@ -251,7 +347,7 @@ export function CalendarView({
                 className={`text-sm ${
                   day.isToday
                     ? "text-accent font-bold"
-                    : day.isCurrentMonth
+                    : viewMode === "week" || day.isCurrentMonth
                     ? "text-slate-300"
                     : "text-slate-600"
                 }`}
@@ -271,21 +367,28 @@ export function CalendarView({
             </div>
 
             <div className="space-y-1">
-              {day.streams.slice(0, 3).map((event, i) => (
-                <div
-                  key={i}
-                  className={`px-1.5 py-0.5 rounded text-xs truncate ${
-                    event.type === "start"
-                      ? "bg-green-500/20 text-green-400"
-                      : event.type === "end"
-                      ? "bg-red-500/20 text-red-400"
-                      : "bg-blue-500/20 text-blue-400"
-                  }`}
-                  title={`${event.stream.tokenSymbol} stream`}
-                >
-                  {event.stream.tokenSymbol}
-                </div>
-              ))}
+              {day.streams.slice(0, 3).map((event, i) => {
+                const isOutgoing = Boolean(
+                  userPublicKey && event.stream.sender === userPublicKey,
+                );
+                const eventRoleLabel =
+                  event.type === "start"
+                    ? "start"
+                    : event.type === "end"
+                    ? "end"
+                    : isOutgoing
+                    ? "outgoing"
+                    : "incoming";
+                return (
+                  <div
+                    key={i}
+                    className={`px-1.5 py-0.5 rounded text-xs truncate ${getEventBadgeClass(event, userPublicKey)}`}
+                    title={`${event.stream.tokenSymbol} stream (${eventRoleLabel})`}
+                  >
+                    {event.stream.tokenSymbol}
+                  </div>
+                );
+              })}
               {day.streams.length > 3 && (
                 <span className="text-xs text-slate-500">
                   +{day.streams.length - 3} more

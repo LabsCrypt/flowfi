@@ -51,7 +51,19 @@ vi.mock('@stellar/stellar-sdk', () => {
         sign: () => {},
       }),
     },
-    Address: class {},
+    Address: class {
+      constructor(public address: string) {}
+      toScVal() {
+        return { scv: `address:${this.address}` };
+      }
+    },
+    xdr: {
+      ScVal: class {
+        static scvVec(values: unknown[]) {
+          return { scv: 'vec', values };
+        }
+      },
+    },
     nativeToScVal: (v: unknown) => ({ scv: String(v) }),
     scValToNative: (v: unknown) => v,
     rpc: {
