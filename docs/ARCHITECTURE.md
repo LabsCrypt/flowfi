@@ -253,17 +253,17 @@ FlowFi actions split into two categories based on who holds the signing key:
 | Action | Signer | How |
 |---|---|---|
 | **Top-up** | Server (custodial) | Backend submits the transaction using `KEEPER_SECRET_KEY`. The frontend sends only the stream ID and amount. This is the only action signed with a key the backend holds. |
-| **Cancel** | Sender wallet (non-custodial) | `backend/src/controllers/stream/cancel.ts` submits the on-chain cancel server-side, but signs it with the sender's secret supplied in the request body (`senderSecret`) — never `KEEPER_SECRET_KEY`. Returns `400` if `senderSecret` is missing. |
+| **Cancel** | Sender wallet (non-custodial) | The wallet signs the unsigned cancel XDR returned by `POST /v1/streams/simulate` (`action: "cancel"`) and posts it as `signedXdr` to `POST /v1/streams/:streamId/cancel`; `backend/src/controllers/stream/cancel.ts` broadcasts it via `submitSignedCancel()`. The backend never sees a secret key, and a request that still carries `senderSecret` is rejected with `400` (issue #1845). |
 | **Withdraw** | Wallet (non-custodial) | Frontend builds and signs the transaction via the connected wallet (Freighter). The backend currently only simulates server-side; the real transaction is signed and submitted by the frontend. |
 | **Pause / Resume** | Wallet (non-custodial) | Same as withdraw — frontend-signed. The backend simulate endpoints exist for fee estimation but do not submit. |
 | **Create stream** | Wallet (non-custodial) | Frontend signs via wallet and submits directly to the RPC. |
 
-> **Important for contributors:** `top-up` is the only action the backend can sign with a key it holds (`KEEPER_SECRET_KEY`). Every other mutating action must be authorized by the user's own key: pause/resume/withdraw/create are signed in the mounted wallet, and cancel is signed server-side with the caller-supplied `senderSecret`. Do not add new server-side submit paths that sign with the keeper key, and do not wire pause/resume/withdraw to a server-side submit path.
+> **Important for contributors:** `top-up` is the only action the backend can sign with a key it holds (`KEEPER_SECRET_KEY`). Every other mutating action must be authorized by the user's own key: pause/resume/withdraw/create/cancel are all signed in the mounted wallet; for cancel the backend only broadcasts the wallet-signed `signedXdr`. Do not add new server-side submit paths that sign with the keeper key, and do not wire pause/resume/withdraw to a server-side submit path.
 
 Signing custody across `backend/src/controllers/stream/*.ts` and `backend/src/services/sorobanService.ts` (verified by grepping for `KEEPER_SECRET_KEY`):
 
 - `topUpStream()` in `backend/src/services/sorobanService.ts` is the **only** caller of the keeper secret. If `KEEPER_SECRET_KEY` is unset it throws and the request returns `500`.
-- `cancelStream()` takes a `senderSecret` argument; `backend/src/controllers/stream/cancel.ts` reads it from `req.body.senderSecret`, so cancel is not custodial.
+- `submitSignedCancel()` broadcasts the wallet-signed envelope that `backend/src/controllers/stream/cancel.ts` reads from `req.body.signedXdr`, so cancel is not custodial and never touches the keeper key.
 
 ---
 
@@ -286,8 +286,8 @@ To run the full stack end-to-end, set the following secrets. See [`backend/.env.
 ### Frontend
 
 | Variable | Purpose |
-|---|---|---|
-| `NEXT_PUBLIC_API_URL` | Base URL of the backend API (e.g. `http://localhost:3001/v1`) |
+|---|---|
+| `NEXT_PUBLIC_API_URL` | Origin of the backend API, without a version prefix (e.g. `http://localhost:3001`); the app appends `/v1` |
 | `NEXT_PUBLIC_APP_VERSION` | Displayed in Settings; optional, defaults to `1.0.0` |
 | `NEXT_PUBLIC_STELLAR_NETWORK` | `TESTNET` or `MAINNET` — must match the backend value |
 | `NEXT_PUBLIC_STELLAR_EXPERT_URL` | Base URL for Stellar Expert explorer links (e.g. `https://stellar.expert/explorer/testnet`) |

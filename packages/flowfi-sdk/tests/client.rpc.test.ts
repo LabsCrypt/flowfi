@@ -61,7 +61,19 @@ vi.mock('@stellar/stellar-sdk', () => {
     Account: FakeAccount,
     Contract: FakeContract,
     TransactionBuilder: FakeBuilder,
-    Address: class {},
+    Address: class {
+      constructor(public address: string) {}
+      toScVal() {
+        return { scv: this.address, type: 'address' };
+      }
+    },
+    xdr: {
+      ScVal: class {
+        static scvVec(values: unknown[]) {
+          return { scv: values, type: 'vec' };
+        }
+      },
+    },
     // Tag encoded args so tests can assert the ScVal type used.
     nativeToScVal: (v: unknown, opts?: { type?: string }) => ({ scv: v, type: opts?.type }),
     // "ScVals" in these tests are `{ native: x }` wrappers.

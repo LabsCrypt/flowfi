@@ -520,6 +520,12 @@ export class SorobanEventWorker {
     let lastCursor: string | null = state.lastCursor;
     let lastLedger: number = state.lastLedger;
     let sawSuccess = false;
+    // Progress is tracked in the RPC's original (ledger, event id) order, not
+    // in the processing order below: `sortedEvents` hoists stream_created to
+    // the front, so "the event processed last" is not "the latest event" and
+    // using it would move the cursor backwards (or erratically) (#2006).
+    const rpcOrder = new Map(response.events.map((event, index) => [event, index]));
+    let furthestSuccess: { ledger: number; index: number; id: string } | null = null;
     // Successfully processed events grouped by ledger, for checkpointing.
     const processedByLedger = new Map<
       number,
@@ -555,10 +561,16 @@ export class SorobanEventWorker {
           eventType,
         });
         processedByLedger.set(event.ledger, ledgerEvents);
-        // Advance the cursor to the most recent event that was successfully processed.
+        // Remember the furthest successfully processed event in RPC order.
         // This keeps a single malformed event from pinning the entire batch forever.
-        lastCursor = event.id;
-        lastLedger = event.ledger;
+        const index = rpcOrder.get(event) ?? -1;
+        if (
+          furthestSuccess === null ||
+          event.ledger > furthestSuccess.ledger ||
+          (event.ledger === furthestSuccess.ledger && index > furthestSuccess.index)
+        ) {
+          furthestSuccess = { ledger: event.ledger, index, id: event.id };
+        }
         indexerEventsProcessedTotal.inc({ eventType, result: "processed" });
       } catch (err) {
         indexerEventsProcessedTotal.inc({ eventType, result: "quarantined" });
@@ -572,6 +584,12 @@ export class SorobanEventWorker {
         await quarantineEvent(event, err);
         // Continue processing subsequent events rather than halting.
       }
+    }
+
+    if (furthestSuccess !== null) {
+      lastCursor = furthestSuccess.id;
+      // Never move the persisted ledger backwards within a cycle.
+      lastLedger = Math.max(state.lastLedger, furthestSuccess.ledger);
     }
 
     // If we successfully processed any events in the batch, advance to the last

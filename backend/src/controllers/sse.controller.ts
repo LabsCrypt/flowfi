@@ -98,25 +98,53 @@ export const subscribe = async (req: Request, res: Response) => {
     // Issue #1534: client ids must come from a CSPRNG so concurrently
     // connecting clients cannot collide and clobber each other's registration.
     const clientId = randomUUID();
-
-    res.writeHead(200, {
-      'Content-Type': 'text/event-stream',
-      'Cache-Control': 'no-cache',
-      'Connection': 'keep-alive',
-      'X-Accel-Buffering': 'no',
-    });
-
-    const requestId = requestContext.getStore()?.requestId;
     const sandbox = isSandboxRequest(req);
-    const connectedData = {
-      type: 'connected',
-      clientId,
-      requestId,
-      ...(sandbox && { _sandbox: true }),
-    };
-    res.write(`data: ${JSON.stringify(connectedData)}\n\n`);
 
-    sseService.addClient(clientId, res, subscriptions, sourceIp, publicKey, sandbox);
+    // Register before committing SSE headers: the service re-checks capacity
+    // atomically at this point, since the slots may have filled while the
+    // stream query above was awaiting (issue #2000).
+    const registration = sseService.addClient(
+      clientId,
+      res,
+      subscriptions,
+      sourceIp,
+      publicKey,
+      sandbox,
+    );
+    if (registration && registration.allowed === false) {
+      if (registration.retryAfterSeconds) {
+        res.setHeader('Retry-After', String(registration.retryAfterSeconds));
+      }
+      return sendApiError(
+        res,
+        registration.status ?? 503,
+        'SSE_CONNECTION_REJECTED',
+        registration.message ?? 'SSE connection rejected',
+      );
+    }
+
+    try {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache',
+        'Connection': 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      });
+
+      const requestId = requestContext.getStore()?.requestId;
+      const connectedData = {
+        type: 'connected',
+        clientId,
+        requestId,
+        ...(sandbox && { _sandbox: true }),
+      };
+      res.write(`data: ${JSON.stringify(connectedData)}\n\n`);
+    } catch (error) {
+      // The response died after registration; do not leave a dead client
+      // holding a capacity slot (issue #2000).
+      sseService.closeClient(clientId, 'head-write-failure');
+      throw error;
+    }
     return;
   } catch (error: unknown) {
     if (error instanceof z.ZodError) {

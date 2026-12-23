@@ -119,7 +119,7 @@ Every non-2xx JSON response has the same body, produced only by `sendApiError` (
 
 ## Server-Sent Events (SSE)
 
-The backend exposes an SSE endpoint (`/v1/streams/events`) to stream real-time updates to the frontend whenever on-chain stream events are indexed.
+The backend exposes an SSE endpoint (`GET /v1/events/subscribe`) to stream real-time updates to the frontend whenever on-chain stream events are indexed. It requires a JWT and takes `streams`, `users` or `all=true` query parameters to choose what to subscribe to.
 
 ## Logging & Correlation IDs
 
