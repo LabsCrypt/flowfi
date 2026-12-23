@@ -4,7 +4,8 @@
  * MUST be imported before any other module in the process: the auto-
  * instrumentations patch `http`, `express` and `pg` at require time, so
  * anything they wrap has to be loaded afterwards. `index.ts` imports this
- * module first, for that reason alone.
+ * module before `app.ts`, for that reason alone; the env preload is imported
+ * before both.
  *
  * Export configuration (all optional — with none set the SDK runs in-process
  * and simply drops spans, which is the right default for local development):
@@ -14,11 +15,9 @@
  *  - `OTEL_SERVICE_NAME`              — service name (default `flowfi-backend`).
  */
 
-// ES module imports are hoisted, so any `dotenv.config()` in the entrypoint's
-// module body would run *after* this file. Load the env here to make sure the
-// OTEL_* variables come from the same .env as everything else.
-const { default: dotenv } = await import('dotenv');
-dotenv.config();
+// The env preload is imported here as well as first in the entry point so a
+// direct import of this module still sees the same OTEL_* values (#1998).
+import '../config/dotenv.js';
 
 if (process.env.OTEL_SDK_DISABLED !== 'true') {
   const { NodeSDK } = await import('@opentelemetry/sdk-node');

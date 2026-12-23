@@ -8,6 +8,7 @@
  * structure — an immediate first run plus a repeating timer.
  */
 import { prisma } from "../lib/prisma.js";
+import { InFlightTracker } from "../lib/in-flight.js";
 import logger from "../logger.js";
 
 /** Keys older than seven days can no longer be replayed and are pruned. */
@@ -54,6 +55,13 @@ export async function pruneExpiredIdempotencyKeys(
   return count;
 }
 
+const inFlight = new InFlightTracker();
+
+/** Wait for a prune sweep that was already running when the timer was stopped. */
+export function waitForIdempotencyPruneWorkerDrain(): Promise<void> {
+  return inFlight.drain();
+}
+
 /**
  * Start the retention worker: prune once immediately, then on every interval.
  * Returns the timer so `stopWorkers` can clear it on shutdown.
@@ -62,7 +70,7 @@ export function startIdempotencyPruneWorker(
   intervalMs: number = IDEMPOTENCY_PRUNE_INTERVAL_MS,
 ): NodeJS.Timeout {
   const run = (phase: "Initial" | "Scheduled") => {
-    pruneExpiredIdempotencyKeys().catch((error) => {
+    void inFlight.track(pruneExpiredIdempotencyKeys()).catch((error) => {
       logger.error(`[IdempotencyPruneWorker] ${phase} run failed:`, error);
     });
   };

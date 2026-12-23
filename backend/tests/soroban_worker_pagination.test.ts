@@ -539,6 +539,86 @@ describe('ledger pagination and indexer cursor (#1756)', () => {
       expect(order).toHaveLength(3);
     });
 
+    describe('progress is independent of stream_created reordering (#2006)', () => {
+      it('advances to the latest event in RPC order, not the last one processed', async () => {
+        withState(900, null);
+        const order: string[] = [];
+        vi.spyOn(
+          worker as unknown as { processEvent: (e: rpc.Api.EventResponse) => Promise<void> },
+          'processEvent',
+        ).mockImplementation(async (event) => {
+          order.push(event.id);
+        });
+        getEvents.mockResolvedValue(
+          eventsResponse(
+            [
+              makeEvent({ id: 'withdraw-901', ledger: 901, name: 'tokens_withdrawn' }),
+              makeEvent({ id: 'created-902', ledger: 902, name: 'stream_created' }),
+            ],
+            { latestCursor: undefined },
+          ),
+        );
+
+        await (worker as unknown as { fetchAndProcessEvents: () => Promise<void> }).fetchAndProcessEvents();
+
+        // stream_created still runs first...
+        expect(order).toEqual(['created-902', 'withdraw-901']);
+        // ...but progress lands on the latest event, not on the one processed last.
+        expect(persistedState()).toEqual({ lastLedger: 902, lastCursor: 'created-902' });
+      });
+
+      it('orders events within one ledger by their RPC position', async () => {
+        withState(900, null);
+        stubProcessing(() => false);
+        getEvents.mockResolvedValue(
+          eventsResponse(
+            [
+              makeEvent({ id: '901-a', ledger: 901, name: 'tokens_withdrawn' }),
+              makeEvent({ id: '901-b', ledger: 901, name: 'tokens_withdrawn' }),
+              makeEvent({ id: '901-c', ledger: 901, name: 'stream_created' }),
+            ],
+            { latestCursor: undefined },
+          ),
+        );
+
+        await (worker as unknown as { fetchAndProcessEvents: () => Promise<void> }).fetchAndProcessEvents();
+
+        expect(persistedState()).toEqual({ lastLedger: 901, lastCursor: '901-c' });
+      });
+
+      it('lands on the furthest success when a hoisted stream_created fails', async () => {
+        withState(900, null);
+        stubProcessing((event) => event.id === 'created-903');
+        getEvents.mockResolvedValue(
+          eventsResponse(
+            [
+              makeEvent({ id: 'withdraw-901', ledger: 901, name: 'tokens_withdrawn' }),
+              makeEvent({ id: 'withdraw-902', ledger: 902, name: 'tokens_withdrawn' }),
+              makeEvent({ id: 'created-903', ledger: 903, name: 'stream_created' }),
+            ],
+            { latestCursor: undefined },
+          ),
+        );
+
+        await (worker as unknown as { fetchAndProcessEvents: () => Promise<void> }).fetchAndProcessEvents();
+
+        expect(hoisted.indexer.quarantineEvent).toHaveBeenCalledTimes(1);
+        expect(persistedState()).toEqual({ lastLedger: 902, lastCursor: 'withdraw-902' });
+      });
+
+      it('never moves lastLedger below the persisted ledger', async () => {
+        withState(905, 'cursor-905-1');
+        stubProcessing(() => false);
+        getEvents.mockResolvedValue(
+          eventsResponse([makeEvent({ id: 'late-903', ledger: 903, name: 'tokens_withdrawn' })]),
+        );
+
+        await (worker as unknown as { fetchAndProcessEvents: () => Promise<void> }).fetchAndProcessEvents();
+
+        expect(persistedState().lastLedger).toBe(905);
+      });
+    });
+
     it('creates the state row on first persistence', async () => {
       withState(0, null);
       stubProcessing(() => false);

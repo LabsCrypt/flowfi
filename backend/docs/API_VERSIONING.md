@@ -199,16 +199,23 @@ The API version middleware automatically:
 
 ### Creating a Stream (v1)
 
+Registers a stream that was already created on-chain by the sender's wallet.
+`sender` must match the authenticated wallet; amounts are i128 values sent as
+strings.
+
 ```bash
 POST /v1/streams
 Content-Type: application/json
+Authorization: Bearer <jwt>
 
 {
+  "streamId": 1,
   "sender": "GABC...",
   "recipient": "GDEF...",
   "tokenAddress": "CBCD...",
-  "amount": "10000",
-  "duration": 86400
+  "ratePerSecond": "115740",
+  "depositedAmount": "10000000",
+  "startTime": 1708531200
 }
 ```
 

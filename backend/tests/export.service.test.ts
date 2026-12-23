@@ -1,5 +1,7 @@
+import { EventEmitter } from "node:events";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import {
+  formatAmount,
   getProtocolFeeForEvent,
   mapEventToTransaction,
   transactionToCSVRow,
@@ -210,6 +212,158 @@ describe("Export Service - Issues #1700 & #1701", () => {
 
       expect(mockRes.headersSent).toBe(true);
       expect(mockRes.ended).toBe(true);
+    });
+  });
+
+  describe("Issue #2009: formatAmount", () => {
+    it.each([
+      ["-5000000", 7, "-0.5000000"],
+      ["5000000", 7, "0.5000000"],
+      ["-10000000", 7, "-1.0000000"],
+      ["-12345678901", 7, "-1234.5678901"],
+      ["0", 7, "0.0000000"],
+      ["-1", 7, "-0.0000001"],
+      ["42", 0, "42"],
+      ["-42", 0, "-42"],
+      // 10 ** 30 is not exactly representable as a Number; BigInt keeps it exact.
+      ["1000000000000000000000000000000", 30, "1.000000000000000000000000000000"],
+    ])("formatAmount(%j, %d) === %j", (stroops, decimals, expected) => {
+      expect(formatAmount(stroops, decimals)).toBe(expected);
+    });
+
+    it("rejects invalid decimals", () => {
+      expect(() => formatAmount("1", -1)).toThrow(RangeError);
+      expect(() => formatAmount("1", 1.5)).toThrow(RangeError);
+    });
+  });
+
+  describe("Issue #2009: deterministic pagination, backpressure and disconnects", () => {
+    /** An EventEmitter-backed response so drain/close behave like a real socket. */
+    function createStreamingResponse(writeReturns: () => boolean = () => true) {
+      const res: any = new EventEmitter();
+      Object.assign(res, {
+        headersSent: false,
+        destroyed: false,
+        chunks: [] as string[],
+        setHeader: vi.fn(),
+        status: vi.fn(() => res),
+        json: vi.fn(() => res),
+        write: vi.fn((chunk: string) => {
+          res.headersSent = true;
+          res.chunks.push(chunk);
+          return writeReturns();
+        }),
+        end: vi.fn(),
+        destroy: vi.fn(),
+      });
+      return res;
+    }
+
+    function makeStreams(count: number, offset = 0) {
+      const createdAt = new Date("2024-01-01T00:00:00.000Z"); // identical for every stream
+      return Array.from({ length: count }, (_, i) => {
+        const n = offset + i;
+        return {
+          id: `stream-${String(n).padStart(4, "0")}`,
+          streamId: BigInt(n),
+          sender: userAddress,
+          recipient: counterparty,
+          tokenAddress: "CTOKEN",
+          createdAt,
+          events: [
+            {
+              eventType: "CREATED",
+              amount: "10000000",
+              transactionHash: `tx-${n}`,
+              timestamp: 1700000000n,
+            },
+          ],
+        };
+      });
+    }
+
+    it.each([
+      ["CSV", streamTransactionCSV],
+      ["JSON", streamTransactionJSON],
+    ] as const)("%s export orders by (createdAt, id) and pages with an id cursor", async (_kind, fn) => {
+      const page1 = makeStreams(100);
+      const page2 = makeStreams(3, 100);
+      prismaMock.stream.findMany.mockResolvedValueOnce(page1).mockResolvedValueOnce(page2);
+      const res = createStreamingResponse();
+
+      await fn(userAddress, { format: "csv", direction: "all" }, res);
+
+      expect(prismaMock.stream.findMany).toHaveBeenCalledTimes(2);
+      const [first, second] = prismaMock.stream.findMany.mock.calls.map((c: any[]) => c[0]);
+      expect(first.orderBy).toEqual([{ createdAt: "asc" }, { id: "asc" }]);
+      expect(first.cursor).toBeUndefined();
+      expect(second.orderBy).toEqual([{ createdAt: "asc" }, { id: "asc" }]);
+      expect(second).toMatchObject({ skip: 1, cursor: { id: "stream-0099" } });
+      expect(res.end).toHaveBeenCalledTimes(1);
+    });
+
+    it("writes every row exactly once across pages with identical createdAt", async () => {
+      prismaMock.stream.findMany
+        .mockResolvedValueOnce(makeStreams(100))
+        .mockResolvedValueOnce(makeStreams(5, 100));
+      const res = createStreamingResponse();
+
+      await streamTransactionJSON(userAddress, { format: "json", direction: "all" }, res);
+
+      const body = JSON.parse(res.chunks.join(""));
+      expect(body.metadata.totalRecords).toBe(105);
+      const hashes = body.transactions.map((t: any) => t.transactionHash);
+      expect(new Set(hashes).size).toBe(105);
+    });
+
+    it("waits for drain when res.write returns false", async () => {
+      prismaMock.stream.findMany.mockResolvedValueOnce(makeStreams(2));
+      let full = true;
+      const res = createStreamingResponse(() => !full);
+
+      const done = streamTransactionCSV(userAddress, { format: "csv", direction: "all" }, res);
+      await new Promise((r) => setImmediate(r));
+
+      // Only the header has been written; the export is parked on drain.
+      expect(res.write).toHaveBeenCalledTimes(1);
+      expect(prismaMock.stream.findMany).not.toHaveBeenCalled();
+
+      full = false;
+      res.emit("drain");
+      await done;
+
+      expect(res.write).toHaveBeenCalledTimes(3); // header + 2 rows
+      expect(res.end).toHaveBeenCalledTimes(1);
+      expect(res.listenerCount("drain")).toBe(0);
+      expect(res.listenerCount("close")).toBe(0);
+    });
+
+    it("stops querying and does not end the response when the client disconnects", async () => {
+      const res = createStreamingResponse();
+      prismaMock.stream.findMany.mockImplementationOnce(async () => {
+        res.emit("close"); // client goes away while the first page is loading
+        return makeStreams(100);
+      });
+
+      await streamTransactionCSV(userAddress, { format: "csv", direction: "all" }, res);
+
+      expect(prismaMock.stream.findMany).toHaveBeenCalledTimes(1);
+      expect(res.write).toHaveBeenCalledTimes(1); // header only
+      expect(res.end).not.toHaveBeenCalled();
+      expect(res.listenerCount("close")).toBe(0);
+    });
+
+    it("unblocks a pending drain wait when the client disconnects", async () => {
+      prismaMock.stream.findMany.mockResolvedValueOnce(makeStreams(2));
+      const res = createStreamingResponse(() => false);
+
+      const done = streamTransactionJSON(userAddress, { format: "json", direction: "all" }, res);
+      await new Promise((r) => setImmediate(r));
+      res.emit("close");
+      await done;
+
+      expect(prismaMock.stream.findMany).not.toHaveBeenCalled();
+      expect(res.end).not.toHaveBeenCalled();
     });
   });
 });

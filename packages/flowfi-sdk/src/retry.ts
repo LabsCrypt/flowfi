@@ -156,6 +156,25 @@ export function isRetryableError(error: unknown): boolean {
   return false;
 }
 
+/**
+ * Validate the numeric backoff options shared by {@link pollTransactionWithRetry}
+ * and {@link pollUntil}, so both fail fast on the same invalid inputs.
+ *
+ * Comparisons are written as `!(value >= min)` so `NaN` is rejected too,
+ * while `Infinity` stays allowed (e.g. unbounded `maxRetries`/`maxDelayMs`).
+ */
+function validatePollOptions(o: {
+  initialDelayMs: number;
+  backoffFactor: number;
+  maxDelayMs: number;
+  maxRetries: number;
+}): void {
+  if (!(o.initialDelayMs >= 0)) throw new Error('initialDelayMs must be >= 0');
+  if (!(o.backoffFactor >= 1)) throw new Error('backoffFactor must be >= 1');
+  if (!(o.maxRetries >= 0)) throw new Error('maxRetries must be >= 0');
+  if (!(o.maxDelayMs >= 0)) throw new Error('maxDelayMs must be >= 0');
+}
+
 const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 /**
@@ -189,9 +208,7 @@ export async function pollTransactionWithRetry<T>(
   const sleep = options.sleep ?? defaultSleep;
   const random = options.random ?? Math.random;
 
-  if (initialDelayMs < 0) throw new Error('initialDelayMs must be >= 0');
-  if (backoffFactor < 1) throw new Error('backoffFactor must be >= 1');
-  if (maxRetries < 0) throw new Error('maxRetries must be >= 0');
+  validatePollOptions({ initialDelayMs, backoffFactor, maxDelayMs, maxRetries });
 
   let attempt = 0;
   for (;;) {
@@ -241,6 +258,8 @@ export async function pollUntil<T>(
   const retryOn = options.retryOn ?? isRetryableError;
   const sleep = options.sleep ?? defaultSleep;
   const random = options.random ?? Math.random;
+
+  validatePollOptions({ initialDelayMs, backoffFactor, maxDelayMs, maxRetries });
 
   let attempt = 0;
   let lastError: unknown = undefined;
