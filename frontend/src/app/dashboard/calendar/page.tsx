@@ -2,9 +2,10 @@
 
 import React, { useState, useEffect } from "react";
 import Link from "next/link";
-import { ArrowLeft, Calendar as CalendarIcon, Filter } from "lucide-react";
+import { ArrowLeft, Calendar as CalendarIcon, Filter, Wallet } from "lucide-react";
 import { useWallet } from "@/context/wallet-context";
-import { getApiBaseUrl } from "@/lib/api/_shared";
+import { STROOPS_DIVISOR, getApiBaseUrl, toTokenAmount } from "@/lib/api/_shared";
+import { resolveTokenLabel } from "@/lib/tokens";
 import { logger } from "@/lib/logger";
 import { CalendarView } from "@/components/dashboard/CalendarView";
 import { CashflowChart } from "@/components/dashboard/CashflowChart";
@@ -27,11 +28,37 @@ interface Stream {
 
 const API_BASE_URL = `${getApiBaseUrl()}/v1`;
 
+function scaleRatePerSecond(raw: unknown): number {
+  if (typeof raw === "string" && raw.trim() !== "") {
+    const scaled = toTokenAmount(raw);
+    return Number.isFinite(scaled) ? scaled : 0;
+  }
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    return raw / STROOPS_DIVISOR;
+  }
+  return 0;
+}
+
+function resolveStreamTokenSymbol(stream: Record<string, unknown>): string {
+  if (typeof stream.tokenSymbol === "string" && stream.tokenSymbol.trim() !== "") {
+    return stream.tokenSymbol.trim();
+  }
+  const tokenAddress =
+    typeof stream.tokenAddress === "string" ? stream.tokenAddress.trim() : "";
+  if (tokenAddress) {
+    return resolveTokenLabel(tokenAddress);
+  }
+  return "UNKNOWN";
+}
+
 export default function DashboardCalendarPage() {
   const { session, isHydrated } = useWallet();
+  const publicKey = session?.publicKey ?? null;
   const [streams, setStreams] = useState<Stream[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loadedForKey, setLoadedForKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const loading = Boolean(isHydrated && publicKey && loadedForKey !== publicKey);
 
   // Filters
   const [selectedToken, setSelectedToken] = useState("all");
@@ -40,14 +67,14 @@ export default function DashboardCalendarPage() {
 
   // Load streams on mount / wallet change
   useEffect(() => {
-    if (!isHydrated || !session?.publicKey) return;
+    if (!isHydrated || !publicKey) return;
 
     const controller = new AbortController();
 
     void (async () => {
       try {
         const response = await fetch(
-          `${API_BASE_URL}/streams?user=${session!.publicKey}`,
+          `${API_BASE_URL}/streams?address=${encodeURIComponent(publicKey)}`,
           { signal: controller.signal }
         );
 
@@ -64,8 +91,8 @@ export default function DashboardCalendarPage() {
           streamId: s.streamId as number,
           sender: s.sender as string,
           recipient: s.recipient as string,
-          tokenSymbol: s.tokenSymbol || "USDC",
-          ratePerSecond: Number(s.ratePerSecond) || 0,
+          tokenSymbol: resolveStreamTokenSymbol(s),
+          ratePerSecond: scaleRatePerSecond(s.ratePerSecond),
           depositedAmount: (s.depositedAmount as string) || "0",
           withdrawnAmount: (s.withdrawnAmount as string) || "0",
           startTime: s.startTime as number,
@@ -82,12 +109,14 @@ export default function DashboardCalendarPage() {
         logger.error("Failed to fetch streams:", err);
         setError(err instanceof Error ? err.message : "Failed to load streams");
       } finally {
-        setLoading(false);
+        if (!controller.signal.aborted) {
+          setLoadedForKey(publicKey);
+        }
       }
     })();
 
     return () => controller.abort();
-  }, [isHydrated, session?.publicKey]);
+  }, [isHydrated, publicKey]);
 
   // Get unique tokens from streams
   const uniqueTokens = React.useMemo(() => {
@@ -107,6 +136,49 @@ export default function DashboardCalendarPage() {
             </div>
           </div>
           <div className="glass-card p-6 h-96 animate-pulse" />
+        </div>
+      </main>
+    );
+  }
+
+  if (!publicKey) {
+    return (
+      <main className="min-h-screen p-4 md:p-8 bg-gradient-to-br from-zinc-950 via-zinc-900 to-black">
+        <div className="max-w-6xl mx-auto space-y-6">
+          <div className="flex items-center gap-4">
+            <Link
+              href="/dashboard"
+              aria-label="Back to Dashboard"
+              className="p-2 rounded-lg hover:bg-white/5 transition-colors"
+            >
+              <ArrowLeft className="h-5 w-5" aria-hidden="true" />
+            </Link>
+            <div>
+              <h1 className="text-2xl font-bold">Cashflow Calendar</h1>
+              <p className="text-slate-400 text-sm">
+                Visualize your stream timelines and project net cashflow
+              </p>
+            </div>
+          </div>
+
+          <section className="glass-card rounded-2xl border-slate-800 p-8 text-center space-y-4">
+            <Wallet className="h-12 w-12 text-accent mx-auto" aria-hidden="true" />
+            <h2 className="text-xl font-semibold">
+              Connect a wallet to view your cashflow calendar
+            </h2>
+            <p className="text-slate-400 text-sm max-w-md mx-auto">
+              Once your Stellar wallet is connected, this page will load your
+              active streams and project your incoming and outgoing cashflow.
+            </p>
+            <div>
+              <Link
+                href="/dashboard"
+                className="inline-flex items-center justify-center rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-slate-950 hover:opacity-90 transition-opacity"
+              >
+                Connect Wallet
+              </Link>
+            </div>
+          </section>
         </div>
       </main>
     );
@@ -153,9 +225,10 @@ export default function DashboardCalendarPage() {
         <div className="flex items-center gap-4">
           <Link
             href="/dashboard"
+            aria-label="Back to Dashboard"
             className="p-2 rounded-lg hover:bg-white/5 transition-colors"
           >
-            <ArrowLeft className="h-5 w-5" />
+            <ArrowLeft className="h-5 w-5" aria-hidden="true" />
           </Link>
           <div>
             <h1 className="text-2xl font-bold">Cashflow Calendar</h1>
@@ -169,12 +242,13 @@ export default function DashboardCalendarPage() {
         <div className="glass-card rounded-2xl border-slate-800 p-4">
           <div className="flex flex-wrap items-center gap-4">
             <div className="flex items-center gap-2">
-              <Filter className="h-4 w-4 text-slate-400" />
+              <Filter className="h-4 w-4 text-slate-400" aria-hidden="true" />
               <span className="text-sm text-slate-400">Filters:</span>
             </div>
 
             {/* Token filter */}
             <select
+              aria-label="Filter by token"
               value={selectedToken}
               onChange={(e) => setSelectedToken(e.target.value)}
               className="px-3 py-1.5 text-sm rounded-lg bg-slate-800/50 border border-slate-700 outline-none focus:border-accent"
@@ -188,6 +262,7 @@ export default function DashboardCalendarPage() {
 
             {/* Direction filter */}
             <select
+              aria-label="Filter by direction"
               value={direction}
               onChange={(e) => setDirection(e.target.value as typeof direction)}
               className="px-3 py-1.5 text-sm rounded-lg bg-slate-800/50 border border-slate-700 outline-none focus:border-accent"

@@ -91,7 +91,8 @@ npx tsx scripts/seed-mock-data.ts
 ```
 
 The script uses `DATABASE_URL` if set; otherwise, it defaults to the local
-sandbox database at `******localhost:5433/flowfi`.
+sandbox database at `postgresql://flowfi:flowfi_dev_password@localhost:5433/flowfi`
+(the local Docker Compose credentials).
 
 Once the services are running, open the app at [http://localhost:3000](http://localhost:3000).
 Select **Sandbox** in the frontend network selector to use the local mock RPC
