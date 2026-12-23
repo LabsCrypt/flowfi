@@ -340,31 +340,34 @@ describe('event cursor: page size boundaries', () => {
 });
 
 describe('event cursor: a cursor the database cannot resolve', () => {
-  it('answers 500 for a cursor that names no event', async () => {
-    // There is no recovery path: the route passes the raw id to Prisma, and
-    // a missing row throws. So a caller who follows a cursor they saved
-    // before the events were pruned gets a server error, not an empty page.
-    // This test pins that as the current contract; #1746 asks for recovery,
-    // which the code does not implement — reported rather than assumed.
+  it('answers 400 for a cursor that names no event', async () => {
+    // A caller who follows a cursor they saved before the events were pruned
+    // gets a client error, not a server fault (#2004).
     findMany.mockRejectedValue(new Error('Record to update not found.'));
 
     const res = await request(app).get(`${PATH}?cursor=evt-deleted`);
 
-    expect(res.status).toBe(500);
-    expectErrorEnvelope(
-      res,
-      'INTERNAL_SERVER_ERROR',
-      'A technical error occurred. Please try again later.',
-    );
+    expect(res.status).toBe(400);
+    expectErrorEnvelope(res, 'INVALID_CURSOR', 'Invalid cursor parameter');
   });
 
-  it('answers 500 for a cursor that is not an id at all, rather than 400', async () => {
+  it('answers 400 for a cursor that fails Prisma validation', async () => {
     findMany.mockRejectedValue(new Error("Invalid `prisma.streamEvent.findMany()` invocation"));
 
     const res = await request(app).get(`${PATH}?cursor=${encodeURIComponent('not-a-uuid')}`);
 
-    expect(res.status).toBe(500);
-    expect(res.body.error.code).toBe('INTERNAL_SERVER_ERROR');
+    expect(res.status).toBe(400);
+    expect(res.body.error.code).toBe('INVALID_CURSOR');
+  });
+
+  it('rejects a malformed cursor before reaching the database', async () => {
+    const res = await request(app).get(
+      `${PATH}?cursor=${encodeURIComponent('evt 7 with spaces')}`,
+    );
+
+    expect(res.status).toBe(400);
+    expectErrorEnvelope(res, 'INVALID_CURSOR', 'Invalid cursor parameter');
+    expect(findMany).not.toHaveBeenCalled();
   });
 
   it('does not retry or silently fall back to the first page', async () => {
@@ -372,7 +375,7 @@ describe('event cursor: a cursor the database cannot resolve', () => {
     // learn the difference.
     findMany.mockRejectedValue(new Error('Record to update not found.'));
 
-    await request(app).get(`${PATH}?cursor=evt-gone`).expect(500);
+    await request(app).get(`${PATH}?cursor=evt-gone`).expect(400);
 
     expect(findMany).toHaveBeenCalledTimes(1);
   });

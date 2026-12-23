@@ -22,6 +22,13 @@ const WARNING_THRESHOLD_HOURS = 48;
 const CRITICAL_THRESHOLD_HOURS = 24;
 const DEDUPLICATION_WINDOW_HOURS = 24;
 
+/**
+ * Streams currently being processed by a runway sweep. The hourly timer can
+ * fire while a previous sweep is still awaiting a webhook, so a per-stream
+ * guard keeps the two runs from alerting on the same stream concurrently.
+ */
+const inFlightStreamIds = new Set<string>();
+
 interface RunwayCalculation {
   streamId: bigint;
   remainingRunwaySeconds: number;
@@ -218,15 +225,20 @@ export async function runStreamRunwayCheck(): Promise<void> {
       );
 
       for (const stream of page) {
+        const key = stream.streamId.toString();
+        if (inFlightStreamIds.has(key)) continue;
+        inFlightStreamIds.add(key);
+
         try {
           const runway = calculateStreamRunway(stream, now);
-          const key = stream.streamId.toString();
 
           // Check critical threshold (24 hours)
           if (runway.remainingRunwaySeconds <= CRITICAL_THRESHOLD_HOURS * 3600) {
             if (!critical.has(key)) {
-              await sendLowBalanceAlert(runway, "CRITICAL_24H");
+              // Record before sending: an overlapping sweep then sees the
+              // history entry instead of dispatching a duplicate alert.
               await recordAlert(stream.streamId, "CRITICAL_24H");
+              await sendLowBalanceAlert(runway, "CRITICAL_24H");
               criticalsSent++;
             }
           }
@@ -236,8 +248,8 @@ export async function runStreamRunwayCheck(): Promise<void> {
             WARNING_THRESHOLD_HOURS * 3600
           ) {
             if (!warning.has(key)) {
-              await sendLowBalanceAlert(runway, "WARNING_48H");
               await recordAlert(stream.streamId, "WARNING_48H");
+              await sendLowBalanceAlert(runway, "WARNING_48H");
               warningsSent++;
             }
           }
@@ -246,6 +258,8 @@ export async function runStreamRunwayCheck(): Promise<void> {
             `[RunwayWorker] Error processing stream ${stream.streamId}:`,
             error,
           );
+        } finally {
+          inFlightStreamIds.delete(key);
         }
       }
 

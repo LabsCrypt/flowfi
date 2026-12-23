@@ -54,6 +54,10 @@ type TestRequest = {
   user?: { publicKey?: string };
 };
 
+/** A format-valid Stellar account id, so summary address validation lets tests through. */
+const stellarAddress = (seed: string) =>
+  `G${seed.toUpperCase().replace(/[^A-Z2-7]/g, "A").padEnd(55, "A").slice(0, 55)}`;
+
 describe("Stream Controller", () => {
   let req: TestRequest;
   let res: Partial<Response>;
@@ -364,6 +368,34 @@ describe("Stream Controller", () => {
         }),
       );
     });
+
+    it('returns 400 for a malformed cursor instead of a 500 (Issue #2004)', async () => {
+      req.params = { streamId: '123' };
+      req.query = { cursor: 'has spaces And a tab\t' };
+
+      await getStreamEvents(req as Request, res as Response);
+
+      expect(res.status).toHaveBeenCalledWith(400);
+      expect(res.json).toHaveBeenCalledWith({
+        error: { code: 'INVALID_CURSOR', message: 'Invalid cursor parameter' },
+      });
+      expect(prisma.streamEvent.findMany).not.toHaveBeenCalled();
+    });
+
+    it('returns 400 when the cursor cannot be resolved (Issue #2004)', async () => {
+      req.params = { streamId: '123' };
+      req.query = { cursor: 'evt-deleted' };
+      (prisma.streamEvent.findMany as any).mockRejectedValue(
+        new Error('Record to update not found.'),
+      );
+
+      await getStreamEvents(req as Request, res as Response);
+
+      expect(res.status).toHaveBeenCalledWith(400);
+      expect(res.json).toHaveBeenCalledWith({
+        error: { code: 'INVALID_CURSOR', message: 'Invalid cursor parameter' },
+      });
+    });
   });
 
   describe("getStreamClaimableAmount", () => {
@@ -552,8 +584,23 @@ describe("Stream Controller", () => {
       expect(res.status).toHaveBeenCalledWith(400);
     });
 
+    it("rejects a malformed address before querying (Issue #2004)", async () => {
+      req.params = { address: "NOT_A_STELLAR_ADDRESS" };
+
+      await getUserStreamSummary(req as any, res as Response);
+
+      expect(res.status).toHaveBeenCalledWith(400);
+      expect(res.json).toHaveBeenCalledWith({
+        error: {
+          code: "INVALID_ADDRESS",
+          message: "Invalid Stellar address",
+        },
+      });
+      expect(prisma.stream.findMany).not.toHaveBeenCalled();
+    });
+
     it("should cap outgoing and incoming streams to MAX_USER_STREAMS (Issue #1246)", async () => {
-      req.params = { address: "GUSER1" };
+      req.params = { address: stellarAddress("USER1") };
 
       // Simulate a wallet with more streams than the cap
       const manyStreams = Array.from({ length: MAX_USER_STREAMS + 100 }, (_, i) => ({
@@ -594,7 +641,7 @@ describe("Stream Controller", () => {
     });
 
     it("should not set truncated flag when under the cap (Issue #1246)", async () => {
-      req.params = { address: "GUSER_NO_TRUNC" };
+      req.params = { address: stellarAddress("USER_NO_TRUNC") };
 
       const fewStreams = Array.from({ length: 5 }, (_, i) => ({
         streamId: i,
@@ -625,7 +672,7 @@ describe("Stream Controller", () => {
     });
 
     it("should set truncated=true when either direction hits the cap (Issue #1246)", async () => {
-      req.params = { address: "GUSER_TRUNC" };
+      req.params = { address: stellarAddress("USER_TRUNC") };
 
       const atCap = Array.from({ length: MAX_USER_STREAMS }, (_, i) => ({
         streamId: i,
@@ -658,7 +705,7 @@ describe("Stream Controller", () => {
     });
 
     it('serves cache hits, expires summaries, and reloads after the TTL', async () => {
-      const address = 'GSUMMARY_CACHE_TTL';
+      const address = stellarAddress('SUMMARY_CACHE_TTL');
       req.params = { address };
       const now = vi.spyOn(Date, 'now').mockReturnValue(10_000);
       (prisma.stream.findMany as any).mockResolvedValue([]);
@@ -679,7 +726,7 @@ describe("Stream Controller", () => {
     });
 
     it('returns 500 with the public error contract when a summary dependency fails', async () => {
-      req.params = { address: 'GSUMMARY_DEPENDENCY_FAILURE' };
+      req.params = { address: stellarAddress('SUMMARY_DEPENDENCY_FAILURE') };
       (prisma.stream.findMany as any).mockRejectedValue(new Error('database unavailable'));
 
       await getUserStreamSummary(req as any, res as Response);
@@ -694,9 +741,12 @@ describe("Stream Controller", () => {
     });
 
     it('invalidates cached sender and recipient summaries after stream creation', async () => {
-      const sender = 'GSENDER';
-      const recipient = 'GRECIPIENT';
+      const sender = stellarAddress('SENDER');
+      const recipient = stellarAddress('RECIPIENT');
       req.params = { address: sender };
+      req.body.sender = sender;
+      req.body.recipient = recipient;
+      (req as any).user = { publicKey: sender };
       (prisma.stream.findMany as any).mockResolvedValue([]);
       await getUserStreamSummary(req as any, res as Response);
       expect(prisma.stream.findMany).toHaveBeenCalledTimes(2);
@@ -779,6 +829,50 @@ describe("Stream Controller", () => {
       await resumeStream(req as Request, res as Response);
 
       expect(res.status).toHaveBeenCalledWith(200);
+    });
+
+    it('rejects an inactive stream before simulating resume (Issue #2003)', async () => {
+      req.params = { streamId: '123' };
+      (req as any).user = { publicKey: 'GUSER1' };
+      (prisma.stream.findUnique as any).mockResolvedValue({
+        streamId: 123,
+        sender: 'GUSER1',
+        isPaused: true,
+        isActive: false,
+      });
+
+      await resumeStream(req as Request, res as Response);
+
+      expect(res.status).toHaveBeenCalledWith(409);
+      expect(res.json).toHaveBeenCalledWith({
+        error: {
+          code: 'CONFLICT',
+          message: 'Cannot resume an inactive stream',
+        },
+      });
+      expect(sorobanService.resumeStream).not.toHaveBeenCalled();
+    });
+
+    it('rejects an already-active stream before simulating resume (Issue #2003)', async () => {
+      req.params = { streamId: '123' };
+      (req as any).user = { publicKey: 'GUSER1' };
+      (prisma.stream.findUnique as any).mockResolvedValue({
+        streamId: 123,
+        sender: 'GUSER1',
+        isPaused: false,
+        isActive: true,
+      });
+
+      await resumeStream(req as Request, res as Response);
+
+      expect(res.status).toHaveBeenCalledWith(409);
+      expect(res.json).toHaveBeenCalledWith({
+        error: {
+          code: 'CONFLICT',
+          message: 'Stream is already active and not paused',
+        },
+      });
+      expect(sorobanService.resumeStream).not.toHaveBeenCalled();
     });
   });
 });

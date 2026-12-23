@@ -16,6 +16,7 @@ import type { AuthenticatedRequest } from "../types/auth.types.js";
 import { parseStreamId } from "../lib/stream-id.js";
 import { applyTopUpOnce } from "../services/top-up-writer.js";
 import { createStreamSchema, parsePagination } from "../validators/stream.validator.js";
+import { STELLAR_PUBLIC_KEY_REGEX } from "../validators/user.validator.js";
 import {
   DEFAULT_EVENTS_PAGE_SIZE,
   MAX_EVENTS_PAGE_SIZE,
@@ -49,6 +50,36 @@ export const EMBEDDED_EVENTS_LIMIT = 20;
  * frontend can offer a pagination or export fallback.
  */
 export const MAX_USER_STREAMS = 500;
+
+/** Upper bound for an opaque event-id cursor, so a bogus value cannot reach Prisma. */
+const MAX_CURSOR_LENGTH = 200;
+
+function isValidEventCursor(cursor: string): boolean {
+  return (
+    cursor.length > 0 &&
+    cursor.length <= MAX_CURSOR_LENGTH &&
+    /^[^\s]+$/.test(cursor)
+  );
+}
+
+/**
+ * A cursor can name an event that no longer exists (pruned/replayed) or fail
+ * Prisma's validation. Both are caller errors, not server faults — previously
+ * they fell through to the generic 500 branch.
+ */
+function isEventCursorError(error: unknown): boolean {
+  const mapped = fromPrismaError(error);
+  if (
+    mapped?.code === "RESOURCE_NOT_FOUND" ||
+    mapped?.code === "VALIDATION_ERROR"
+  ) {
+    return true;
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  return /record\s+.*not found|invalid\s+.*findmany|cursor.*(?:invalid|not found)/i.test(
+    message,
+  );
+}
 
 function sumStringI128(values: string[]): string {
   let total = 0n;
@@ -345,6 +376,9 @@ export const getStreamEvents = async (req: Request, res: Response) => {
 
     const cursor =
       typeof req.query["cursor"] === "string" ? req.query["cursor"] : undefined;
+    if (cursor && !isValidEventCursor(cursor)) {
+      return sendApiError(res, 400, "INVALID_CURSOR", "Invalid cursor parameter");
+    }
     const order =
       req.query["order"] === "asc" ? ("asc" as const) : ("desc" as const);
     const eventType =
@@ -384,19 +418,29 @@ export const getStreamEvents = async (req: Request, res: Response) => {
       whereClause.eventType = eventType;
     }
 
-    const [events, total] = await withReplicaFallback((client) => Promise.all([
-      client.streamEvent.findMany({
-        where: whereClause,
-        // `timestamp` is not unique (events in the same block/ledger can
-        // share a timestamp), so it can't be the sole sort key for cursor
-        // pagination. Add `id` as a unique tiebreaker so ordering (and
-        // therefore cursor pagination) is stable across pages.
-        orderBy: [{ timestamp: order }, { id: order }],
-        take: limit,
-        ...(cursor ? { cursor: { id: cursor }, skip: 1 } : { skip: offset }),
-      }),
-      client.streamEvent.count({ where: whereClause }),
-    ]));
+    let events: Awaited<ReturnType<typeof prisma.streamEvent.findMany>>;
+    let total: Awaited<ReturnType<typeof prisma.streamEvent.count>>;
+    try {
+      [events, total] = await withReplicaFallback((client) => Promise.all([
+        client.streamEvent.findMany({
+          where: whereClause,
+          // `timestamp` is not unique (events in the same block/ledger can
+          // share a timestamp), so it can't be the sole sort key for cursor
+          // pagination. Add `id` as a unique tiebreaker so ordering (and
+          // therefore cursor pagination) is stable across pages.
+          orderBy: [{ timestamp: order }, { id: order }],
+          take: limit,
+          ...(cursor ? { cursor: { id: cursor }, skip: 1 } : { skip: offset }),
+        }),
+        client.streamEvent.count({ where: whereClause }),
+      ]));
+    } catch (error) {
+      if (cursor && isEventCursorError(error)) {
+        logger.warn("Invalid stream event cursor:", error);
+        return sendApiError(res, 400, "INVALID_CURSOR", "Invalid cursor parameter");
+      }
+      throw error;
+    }
 
     const hasMore = cursor
       ? events.length === limit
@@ -547,6 +591,9 @@ export const getUserStreamSummary = async (
       : (req.params.address ?? "").trim();
     if (!address) {
       return sendApiError(res, 400, "INVALID_ADDRESS", "Address is required");
+    }
+    if (!STELLAR_PUBLIC_KEY_REGEX.test(address)) {
+      return sendApiError(res, 400, "INVALID_ADDRESS", "Invalid Stellar address");
     }
 
     const nowMs = Date.now();
@@ -863,9 +910,16 @@ export const resumeStream = async (req: Request, res: Response) => {
       return sendApiError(res, 403, "FORBIDDEN", "Only the stream sender can resume the stream");
     }
 
-    // Check if stream is paused
+    // Mirror the contract's resume_stream guards before simulating: a cancelled
+    // or fully drained stream stays inactive even while paused and cannot be
+    // transitioned back to active by a resume.
+    if (!stream.isActive) {
+      return sendApiError(res, 409, "CONFLICT", "Cannot resume an inactive stream");
+    }
+
+    // An active stream that is not paused has already been resumed.
     if (!stream.isPaused) {
-      return sendApiError(res, 409, "CONFLICT", "Stream is not paused");
+      return sendApiError(res, 409, "CONFLICT", "Stream is already active and not paused");
     }
 
     try {
