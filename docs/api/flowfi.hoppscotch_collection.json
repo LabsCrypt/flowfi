@@ -88,7 +88,7 @@
           "auth": { "authType": "inherit", "authActive": true },
           "body": {
             "contentType": "application/json",
-            "body": "{\n  \"sender\": \"<<senderPublicKey>>\",\n  \"recipient\": \"<<recipientPublicKey>>\",\n  \"amount\": 10000,\n  \"token\": \"<<tokenAddress>>\",\n  \"startTime\": 1708531200,\n  \"endTime\": 1711209600\n}"
+            "body": "{\n  \"streamId\": 1,\n  \"sender\": \"<<senderPublicKey>>\",\n  \"recipient\": \"<<recipientPublicKey>>\",\n  \"tokenAddress\": \"<<tokenAddress>>\",\n  \"ratePerSecond\": \"115740\",\n  \"depositedAmount\": \"10000000\",\n  \"startTime\": 1708531200\n}"
           },
           "requestVariables": []
         },
