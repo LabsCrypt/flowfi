@@ -115,6 +115,17 @@ export const createStream = async (req: Request, res: Response) => {
       return sendApiError(res, 403, 'FORBIDDEN', 'Cannot modify a stream owned by another wallet');
     }
 
+    // Issue #2002: a cancelled stream is terminal. The upsert below always
+    // sets isActive: true, so reactivating it here would silently undo a
+    // cancellation. Check the event log before touching the row.
+    const cancellation = await prisma.streamEvent.findFirst({
+      where: { streamId: parsedStreamId, eventType: 'CANCELLED' },
+      select: { id: true },
+    });
+    if (cancellation) {
+      return sendApiError(res, 409, 'STREAM_CANCELLED', 'Cancelled streams cannot be reactivated');
+    }
+
     const chainStream = await getStreamFromChain(parsedStreamId);
     if (!chainStream) {
       return sendApiError(
