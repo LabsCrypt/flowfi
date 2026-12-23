@@ -286,6 +286,8 @@ export class StreamTransactionBuilder {
 }
 
 
+export const MAX_BATCH_WITHDRAW = 30;
+
 /** Build a `withdraw` envelope for a single stream. */
 export async function buildWithdrawXdr(
   streamId: bigint,
@@ -296,6 +298,25 @@ export async function buildWithdrawXdr(
     ...build,
     method: 'withdraw',
     methodArgs: [recipient, streamId],
+  });
+}
+
+/** Build a `batch_withdraw` envelope for up to MAX_BATCH_WITHDRAW (30) streams. */
+export async function buildBatchWithdrawXdr(
+  streamIds: bigint[],
+  recipient: string,
+  build: BuildCallArgs,
+): Promise<string> {
+  if (streamIds.length === 0) {
+    throw new Error('batchWithdraw: streamIds must not be empty');
+  }
+  if (streamIds.length > MAX_BATCH_WITHDRAW) {
+    throw new Error(`batchWithdraw: cannot withdraw more than ${MAX_BATCH_WITHDRAW} streams per transaction (got ${streamIds.length})`);
+  }
+  return buildContractCallXdr({
+    ...build,
+    method: 'batch_withdraw',
+    methodArgs: [recipient, streamIds],
   });
 }
 
