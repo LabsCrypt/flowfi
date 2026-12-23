@@ -85,7 +85,10 @@ export function DashboardOutgoing({
                   <td className="text-right">
                     <div className="flex items-center justify-end gap-2">
                       <Button
+                        type="button"
                         className="secondary-button py-1 px-3 text-sm h-auto inline-flex items-center"
+                        onClick={() => onShowDetails(stream)}
+                        aria-label={`View details for stream to ${stream.recipient}`}
                       >
                         Details
                       </Button>
