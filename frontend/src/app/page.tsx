@@ -5,7 +5,6 @@ import { Features } from "@/components/Features";
 import { Footer } from "@/components/Footer";
 import { Hero } from "@/components/Hero";
 import { HowItWorks } from "@/components/HowItWorks";
-import { Navbar } from "@/components/Navbar";
 import { Stats } from "@/components/Stats";
 
 export default function Home() {
@@ -16,8 +15,6 @@ export default function Home() {
         <div className="absolute top-[30%] -right-[10%] h-[40%] w-[40%] animate-pulse-slow rounded-full bg-accent-secondary opacity-5 blur-[120px] [animation-delay:2s]"></div>
         <div className="absolute -bottom-[10%] left-[20%] h-[30%] w-[30%] animate-pulse-slow rounded-full bg-accent-tertiary opacity-5 blur-[100px] [animation-delay:4s]"></div>
       </div>
-
-      <Navbar />
 
       <main className="relative z-10 flex-1">
         <Hero />
@@ -38,14 +35,11 @@ export default function Home() {
             </p>
             <div className="mt-14 flex flex-col justify-center gap-6 sm:flex-row">
               <Link
-                href="/app"
+                href="/dashboard"
                 className="inline-flex h-14 items-center justify-center rounded-full bg-accent px-10 text-lg font-bold text-background shadow-[0_0_20px_rgba(16,185,129,0.4)] transition-all hover:shadow-[0_0_30px_rgba(16,185,129,0.6)] active:scale-95"
               >
                 Launch App
               </Link>
-              <button className="h-14 rounded-full border border-glass-border bg-glass px-10 text-lg font-bold backdrop-blur-xl transition-all hover:bg-white/5 active:scale-95">
-                Contact Sales
-              </button>
             </div>
           </div>
         </section>
