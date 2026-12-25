@@ -29,7 +29,8 @@ import {
   buildCloseXdr,
   buildCreateStreamXdr,
   buildTopUpXdr,
-  buildWithdrawXdr,
+  buildBatchWithdrawXdr,
+  MAX_BATCH_WITHDRAW,
   simulateAndAssemble,
   validateStreamParams,
   DEFAULT_FEE_BUFFER_MULTIPLIER,
@@ -125,17 +126,22 @@ export class FlowFiClient {
     return { streamId, transactionHash };
   }
 
-  /** Withdraw all claimable funds for each stream ID. */
+  /** Withdraw all claimable funds for up to MAX_BATCH_WITHDRAW streams in a single atomic transaction. */
   async batchWithdraw(streamIds: bigint[], signer: Signer): Promise<WithdrawResult[]> {
     if (streamIds.length === 0) throw new Error('batchWithdraw: streamIds must not be empty');
-    const recipient = await signer.getPublicKey();
-    const out: WithdrawResult[] = [];
-    for (const streamId of streamIds) {
-      const unsigned = await buildWithdrawXdr(streamId, recipient, this.baseBuildArgs(recipient));
-      const { transactionHash, returnValue } = await this.signAndSubmit(unsigned, signer);
-      out.push({ streamId, amount: returnValue ?? 0n, transactionHash });
+    if (streamIds.length > MAX_BATCH_WITHDRAW) {
+      throw new Error(`batchWithdraw: cannot withdraw more than ${MAX_BATCH_WITHDRAW} streams per transaction (got ${streamIds.length})`);
     }
-    return out;
+    const recipient = await signer.getPublicKey();
+    const unsigned = await buildBatchWithdrawXdr(streamIds, recipient, this.baseBuildArgs(recipient));
+    const { transactionHash, returnValue, decodedReturnValue } = await this.signAndSubmit(unsigned, signer);
+    if (Array.isArray(decodedReturnValue)) {
+      return decodedReturnValue.map((entry) => {
+        const [id, amount] = entry as [bigint | number, bigint | number];
+        return { streamId: BigInt(id), amount: BigInt(amount), transactionHash };
+      });
+    }
+    return streamIds.map((streamId) => ({ streamId, amount: returnValue ?? 0n, transactionHash }));
   }
 
   /** Top up an active stream with additional tokens (sender-signed). */
@@ -240,7 +246,7 @@ export class FlowFiClient {
   private async signAndSubmit(
     unsignedXdr: string,
     signer: Signer,
-  ): Promise<{ transactionHash: string; returnValue?: bigint }> {
+  ): Promise<{ transactionHash: string; returnValue?: bigint; decodedReturnValue?: unknown }> {
     const { assembledXdr } = await simulateAndAssemble({
       unsignedXdr,
       networkPassphrase: this.config.networkPassphrase,
@@ -258,9 +264,9 @@ export class FlowFiClient {
 
   private async submitSigned(
     signedXdr: string,
-  ): Promise<{ transactionHash: string; returnValue?: bigint }> {
+  ): Promise<{ transactionHash: string; returnValue?: bigint; decodedReturnValue?: unknown }> {
     if (this.rpcClient && typeof (this.rpcClient as { sendTransaction?: unknown }).sendTransaction === 'function') {
-      return (this.rpcClient as { sendTransaction: (xdr: string) => Promise<{ transactionHash: string; returnValue?: bigint }> }).sendTransaction(signedXdr);
+      return (this.rpcClient as { sendTransaction: (xdr: string) => Promise<{ transactionHash: string; returnValue?: bigint; decodedReturnValue?: unknown }> }).sendTransaction(signedXdr);
     }
     const { TransactionBuilder, scValToNative } = await import('@stellar/stellar-sdk');
     const server = await this.server('sendTransaction');
@@ -295,6 +301,7 @@ export class FlowFiClient {
     return {
       transactionHash: sent.hash,
       returnValue: typeof decoded === 'bigint' || typeof decoded === 'number' ? BigInt(decoded) : undefined,
+      decodedReturnValue: decoded,
     };
   }
 
