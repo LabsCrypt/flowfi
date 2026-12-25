@@ -13,11 +13,26 @@ import { hasValidPrecision, validateAmountInput } from "@/utils/amount";
 import { useModalDialog } from "@/hooks/useModalDialog";
 import toast from "react-hot-toast";
 import { transactionSuccessToast } from "@/lib/transaction-feedback";
+import {
+  formatEndDate,
+  projectedEndTime,
+  runwayAmount,
+  RUNWAY_PRESET_DAYS,
+  SECONDS_PER_DAY,
+} from "@/lib/topup-runway";
 
 interface TopUpModalProps {
   streamId: string;
   token: string;
   currentDeposited: number;
+  /** Tokens streamed per second; enables the runway presets and end date. */
+  ratePerSecond?: number;
+  /** Tokens already withdrawn, for the projected end date. */
+  withdrawn?: number;
+  /** Unix seconds of the stream's last settlement, for the projected end date. */
+  lastUpdateTime?: number;
+  /** A paused stream has no end date to project: it is frozen until resumed. */
+  isPaused?: boolean;
   onConfirm: (streamId: string, amount: string) => Promise<void>;
   onClose: () => void;
 }
@@ -26,6 +41,10 @@ export const TopUpModal: React.FC<TopUpModalProps> = ({
   streamId,
   token,
   currentDeposited,
+  ratePerSecond,
+  withdrawn = 0,
+  lastUpdateTime,
+  isPaused = false,
   onConfirm,
   onClose,
 }) => {
@@ -33,6 +52,9 @@ export const TopUpModal: React.FC<TopUpModalProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  // "Now" for the projected end date, read once when the modal opens: render
+  // must stay pure, and a top-up dialog is only open for moments.
+  const [openedAtSeconds] = useState(() => Math.floor(Date.now() / 1000));
 
   const dialogRef = useModalDialog({
     onClose,
@@ -73,6 +95,26 @@ export const TopUpModal: React.FC<TopUpModalProps> = ({
   const newTotal = !isNaN(parsedAmount) && parsedAmount > 0
     ? currentDeposited + parsedAmount
     : null;
+
+  // Runway presets need the stream's rate; without it they are not offered.
+  const hasRate = ratePerSecond !== undefined && ratePerSecond > 0;
+  const addedDays = hasRate && newTotal !== null ? parsedAmount / ratePerSecond / SECONDS_PER_DAY : null;
+  const projectedEnd =
+    hasRate && newTotal !== null && !isPaused && lastUpdateTime !== undefined
+      ? projectedEndTime(
+          { deposited: currentDeposited, withdrawn, ratePerSecond, lastUpdateTime },
+          parsedAmount,
+          openedAtSeconds,
+        )
+      : null;
+
+  const applyPreset = (days: number) => {
+    const preset = hasRate ? runwayAmount(ratePerSecond, days) : null;
+    if (preset === null) return;
+    setAmount(preset);
+    setError(null);
+    inputRef.current?.focus();
+  };
 
   return (
     <div
@@ -154,6 +196,32 @@ export const TopUpModal: React.FC<TopUpModalProps> = ({
             </span>
           </div>
 
+          {hasRate && (
+            <div className="mt-3 flex flex-wrap gap-2" role="group" aria-label="Extend runway by">
+              {RUNWAY_PRESET_DAYS.map((days) => {
+                const presetAmount = runwayAmount(ratePerSecond, days);
+                const selected = presetAmount !== null && presetAmount === amount;
+                return (
+                  <button
+                    key={days}
+                    type="button"
+                    onClick={() => applyPreset(days)}
+                    disabled={isSubmitting || presetAmount === null}
+                    aria-pressed={selected}
+                    aria-label={`Extend by ${days} days (${presetAmount} ${token})`}
+                    className={`rounded-full border px-3 py-1 text-xs font-medium transition-colors disabled:opacity-50 ${
+                      selected
+                        ? "border-accent bg-accent/15 text-accent"
+                        : "border-glass-border text-slate-300 hover:border-accent hover:text-foreground"
+                    }`}
+                  >
+                    +{days} Days
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
           {error && (
             <p id="topup-error" className="mt-2 text-sm text-red-400 flex items-center gap-1" role="alert">
               <svg className="w-4 h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -173,6 +241,24 @@ export const TopUpModal: React.FC<TopUpModalProps> = ({
                 {newTotal.toFixed(2)} {token}
               </strong>
             </p>
+            {addedDays !== null && (
+              <p className="mt-1 text-slate-400">
+                Adds{" "}
+                <strong className="text-foreground">
+                  {addedDays.toLocaleString("en-US", { maximumFractionDigits: 1 })} days
+                </strong>{" "}
+                of runway
+              </p>
+            )}
+            {projectedEnd !== null && (
+              <p className="mt-1 text-slate-300" data-testid="topup-projected-end">
+                Projected end date:{" "}
+                <strong className="text-foreground">{formatEndDate(projectedEnd)}</strong>
+              </p>
+            )}
+            {hasRate && isPaused && (
+              <p className="mt-1 text-slate-400">The end date is set when the stream resumes.</p>
+            )}
           </div>
         )}
 
