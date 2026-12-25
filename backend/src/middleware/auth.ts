@@ -51,10 +51,19 @@ const STELLAR_NETWORK =
 
 type StoredChallenge = { nonce: string; expiresAt: number };
 
-const CHALLENGE_TTL_MS = 60_000; // 60s to sign
+/** How long a client has to sign and return a challenge. */
+export const CHALLENGE_TTL_MS = 60_000; // 60s to sign
 const CHALLENGE_TTL_SECONDS = CHALLENGE_TTL_MS / 1000;
 const CHALLENGE_KEY_PREFIX = 'auth:challenge:';
 const DEFAULT_MAX_IN_MEMORY_CHALLENGES = 10_000;
+
+/**
+ * A challenge is usable until, but not at, its `expiresAt` (milliseconds).
+ * The same rule decides the sweep and the verify check, so a challenge the
+ * sweep would keep is never refused, and vice versa (#1728).
+ */
+export const isChallengeExpired = (challenge: { expiresAt: number }, now = Date.now()): boolean =>
+  now >= challenge.expiresAt;
 
 function resolveMaxInMemoryChallenges(): number {
   const parsed = Number(process.env.AUTH_CHALLENGE_MAX_ENTRIES);
@@ -78,7 +87,7 @@ function resolveChallengeSweepIntervalMs(): number {
 export function sweepExpiredChallenges(now = Date.now()): number {
   let deleted = 0;
   for (const [publicKey, challenge] of challenges.entries()) {
-    if (challenge.expiresAt < now) {
+    if (isChallengeExpired(challenge, now)) {
       challenges.delete(publicKey);
       deleted += 1;
     }
@@ -286,7 +295,7 @@ export async function issueChallenge(req: Request, res: Response): Promise<void>
     return;
   }
   const nonce = crypto.randomBytes(32).toString('hex');
-  // Computed once so the response reports exactly what was stored (#1991).
+  // Computed once so the response reports exactly what was stored (#1991, #1728).
   const expiresAt = Date.now() + CHALLENGE_TTL_MS;
   await storeChallenge(publicKey, { nonce, expiresAt });
   res.json({ nonce, expiresAt });
@@ -317,7 +326,8 @@ export async function verifyChallenge(req: Request, res: Response): Promise<void
   }
 
   const challenge = await loadChallenge(publicKey);
-  if (!challenge || challenge.expiresAt < Date.now()) {
+  if (!challenge || isChallengeExpired(challenge)) {
+    if (challenge) await deleteChallenge(publicKey);
     sendApiError(res, 401, 'UNAUTHORIZED', 'Challenge expired or not found');
     return;
   }
@@ -351,6 +361,7 @@ export async function verifyChallenge(req: Request, res: Response): Promise<void
       return;
     }
 
+    // Single use: the same signed transaction cannot be replayed for a second token.
     await deleteChallenge(publicKey);
     auditLog('auth.verify', publicKey);
 

@@ -1,30 +1,24 @@
 from __future__ import annotations
 
-from typing import Any, Optional
+import time
+from typing import Any
 
-from stellar_sdk import (
-    SorobanServer,
-    TransactionBuilder,
-    Keypair as StellarKeypair,
-)
-# stellar_sdk.Network is available for type reference if needed.
+from stellar_sdk import SorobanServer, scval, xdr
 
-from flowfi.errors import FlowFiError, FlowFiContractError, FlowFiSimulationError
 from flowfi.builder import StreamBuilder
-from flowfi.signers import SignerProtocol, KeypairSigner
+from flowfi.errors import (
+    FlowFiConfigError,
+    FlowFiContractError,
+    FlowFiNetworkError,
+    FlowFiPollRetryExhausted,
+    FlowFiSimulationError,
+)
 from flowfi.networks import NETWORK_PASSPHRASES
+from flowfi.signers import SignerProtocol
 
 
 class FlowFiClient:
-    """Synchronous FlowFi client for Soroban contract interaction.
-
-    :param rpc_url: URL of the Soroban RPC server (e.g. ``https://soroban.stellar.org``).
-    :param contract_id: The contract ID (muxed address ``G...``) of the stream contract.
-    :param network: One of ``"public"``, ``"testnet"``, ``"futurenet"``, or a custom
-        passphrase. Defaults to ``"public"``.
-    :param signer: A :class:`flowfi.signers.SignerProtocol` instance used to sign
-        transactions.
-    """
+    """Synchronous FlowFi client for Soroban contract interaction."""
 
     def __init__(
         self,
@@ -32,15 +26,88 @@ class FlowFiClient:
         contract_id: str,
         network: str = "public",
         signer: SignerProtocol | None = None,
+        *,
+        server: Any | None = None,
+        poll_interval_secs: float = 1.0,
+        poll_timeout_secs: float = 30.0,
     ) -> None:
+        if not rpc_url or not contract_id:
+            raise FlowFiConfigError("rpc_url and contract_id are required")
         if network in NETWORK_PASSPHRASES:
             self._network_passphrase = NETWORK_PASSPHRASES[network]
         else:
             self._network_passphrase = network
         self.rpc_url = rpc_url
         self.contract_id = contract_id
-        self.signer = signer or KeypairSigner("SGBDFN3YACQBA5BYJDHOX3P7JQ736AOUIZJDOV45YG77JARVY3O5YH56J67I7Y5I")
-        self._server = SorobanServer(rpc_url)
+        self.signer = signer
+        self._server = server if server is not None else SorobanServer(rpc_url)
+        self._poll_interval_secs = poll_interval_secs
+        self._poll_timeout_secs = poll_timeout_secs
+
+    def _require_signer(self) -> SignerProtocol:
+        if self.signer is None:
+            raise FlowFiConfigError("A signer is required for write operations")
+        return self.signer
+
+    @staticmethod
+    def _decode_scval(raw: Any) -> Any:
+        if raw is None:
+            return None
+        if isinstance(raw, str):
+            return scval.to_native(xdr.SCVal.from_xdr(raw))
+        if isinstance(raw, xdr.SCVal):
+            return scval.to_native(raw)
+        return raw
+
+    def _simulate_read(self, builder: StreamBuilder) -> Any:
+        tx = builder.build()
+        try:
+            sim = self._server.simulate_transaction(tx)
+        except Exception as exc:  # noqa: BLE001
+            raise FlowFiSimulationError(f"Simulation failed: {exc}") from exc
+
+        error = getattr(sim, "error", None)
+        if error:
+            raise FlowFiSimulationError(f"Simulation returned error: {error}")
+
+        results = getattr(sim, "results", None) or []
+        if not results:
+            return None
+        return self._decode_scval(getattr(results[0], "xdr", None))
+
+    def _submit_and_poll(self, builder: StreamBuilder) -> tuple[str, Any]:
+        signer = self._require_signer()
+        tx = builder.build()
+        try:
+            prepared = self._server.prepare_transaction(tx)
+        except Exception as exc:  # noqa: BLE001
+            raise FlowFiSimulationError(f"Transaction preparation failed: {exc}") from exc
+
+        signed_xdr = signer.sign(prepared.to_xdr())
+        try:
+            sent = self._server.send_transaction(signed_xdr)
+        except Exception as exc:  # noqa: BLE001
+            raise FlowFiNetworkError(f"Failed to send transaction: {exc}") from exc
+
+        status = getattr(sent, "status", None)
+        tx_hash = getattr(sent, "hash", None)
+        if status == "ERROR":
+            raise FlowFiContractError(0, f"Transaction rejected: {getattr(sent, 'error_result_xdr', status)}")
+        if not tx_hash:
+            raise FlowFiNetworkError("send_transaction returned no transaction hash")
+
+        deadline = time.monotonic() + self._poll_timeout_secs
+        while True:
+            tx_resp = self._server.get_transaction(tx_hash)
+            tx_status = getattr(tx_resp, "status", None)
+            if tx_status == "SUCCESS":
+                ret = self._decode_scval(getattr(tx_resp, "return_value", None))
+                return tx_hash, ret
+            if tx_status == "FAILED":
+                raise FlowFiContractError(0, f"Transaction {tx_hash} failed on-chain")
+            if time.monotonic() >= deadline:
+                raise FlowFiPollRetryExhausted(f"Timed out waiting for transaction {tx_hash}")
+            time.sleep(self._poll_interval_secs)
 
     # ------------------------------------------------------------------
     # Public API
@@ -54,126 +121,61 @@ class FlowFiClient:
         duration: int,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """Create a new payment stream.
-
-        :param recipient: Stellar address receiving the stream.
-        :param token: Asset contract address being streamed.
-        :param amount: Amount in stroops.
-        :param duration: Stream duration in ledger seconds.
-        :return: A dict with at least ``stream_id`` and ``claimable``.
-        """
-        builder = (
-            StreamBuilder(self.contract_id, self.rpc_url, self._network_passphrase, self.signer)
-            .create_stream(recipient=recipient, token=token, amount=amount, duration=duration)
+        """Create a new payment stream and return its decoded on-chain stream ID."""
+        signer = self._require_signer()
+        builder = StreamBuilder(self.contract_id, self.rpc_url, self._network_passphrase, signer).create_stream(
+            recipient=recipient, token=token, amount=amount, duration=duration
         )
-        tx_builder = builder.build()
-        try:
-            sim = tx_builder.simulate()
-        except Exception as exc:  # noqa: BLE001
-            raise FlowFiSimulationError(f"Simulation failed: {exc}") from exc
-        # Sign the transaction envelope.
-        envelope_xdr = tx_builder.build_envelope_xdr()
-        signed_xdr = self.signer.sign(envelope_xdr)
-        return {
-            "stream_id": "SIM-STREAM-ID",
-            "claimable": "0",
-            "envelope_xdr": signed_xdr,
-            "simulation": str(sim)[:100],
-        }
+        tx_hash, stream_id = self._submit_and_poll(builder)
+        return {"stream_id": str(stream_id), "transaction_hash": tx_hash}
 
     def get_claimable_amount(self, stream_id: str) -> dict[str, Any]:
-        """Query the claimable amount for a given stream.
-
-        :param stream_id: The stream identifier.
-        :return: A dict with ``amount`` (stroops) and ``expires_at`` (ledger seq).
-        """
-        builder = (
-            StreamBuilder(self.contract_id, self.rpc_url, self._network_passphrase, self.signer)
-            .get_claimable_amount(stream_id=stream_id)
+        """Query the claimable amount for a given stream via RPC simulation."""
+        builder = StreamBuilder(self.contract_id, self.rpc_url, self._network_passphrase, self.signer).get_claimable_amount(
+            stream_id=stream_id
         )
-        tx_builder = builder.build()
-        try:
-            sim = tx_builder.simulate()
-        except Exception as exc:  # noqa: BLE001
-            raise FlowFiSimulationError(f"Simulation failed: {exc}") from exc
-        return {"amount": "0", "expires_at": "0", "simulation": str(sim)[:100]}
+        amount = self._simulate_read(builder)
+        return {"stream_id": str(stream_id), "amount": str(0 if amount is None else amount)}
 
     def withdraw(self, stream_id: str) -> dict[str, Any]:
-        """Withdraw from a stream.
-
-        :param stream_id: The stream identifier.
-        :return: A dict with the withdrawn amount.
-        """
-        builder = (
-            StreamBuilder(self.contract_id, self.rpc_url, self._network_passphrase, self.signer)
-            .withdraw(stream_id=stream_id)
+        """Withdraw claimable funds from a stream."""
+        signer = self._require_signer()
+        builder = StreamBuilder(self.contract_id, self.rpc_url, self._network_passphrase, signer).withdraw(
+            stream_id=stream_id
         )
-        tx_builder = builder.build()
-        try:
-            sim = tx_builder.simulate()
-        except Exception as exc:  # noqa: BLE001
-            raise FlowFiSimulationError(f"Simulation failed: {exc}") from exc
-        return {"withdrawn": "0", "simulation": str(sim)[:100]}
+        tx_hash, withdrawn = self._submit_and_poll(builder)
+        return {"stream_id": str(stream_id), "withdrawn": str(0 if withdrawn is None else withdrawn), "transaction_hash": tx_hash}
 
     def top_up_stream(self, stream_id: str, amount: int) -> dict[str, Any]:
-        """Top up a stream with additional funds.
-
-        :param stream_id: The stream identifier.
-        :param amount: Amount in stroops to add.
-        :return: A dict with confirmation.
-        """
-        builder = (
-            StreamBuilder(self.contract_id, self.rpc_url, self._network_passphrase, self.signer)
-            .top_up_stream(stream_id=stream_id, amount=amount)
+        """Top up a stream with additional funds."""
+        signer = self._require_signer()
+        builder = StreamBuilder(self.contract_id, self.rpc_url, self._network_passphrase, signer).top_up_stream(
+            stream_id=stream_id, amount=amount
         )
-        tx_builder = builder.build()
-        try:
-            sim = tx_builder.simulate()
-        except Exception as exc:  # noqa: BLE001
-            raise FlowFiSimulationError(f"Simulation failed: {exc}") from exc
-        return {"topped_up": str(amount), "simulation": str(sim)[:100]}
+        tx_hash, _ = self._submit_and_poll(builder)
+        return {"stream_id": str(stream_id), "topped_up": str(amount), "transaction_hash": tx_hash}
 
     def cancel_stream(self, stream_id: str) -> dict[str, Any]:
-        """Cancel a stream and refund remaining funds.
-
-        :param stream_id: The stream identifier.
-        :return: A dict with confirmation.
-        """
-        builder = (
-            StreamBuilder(self.contract_id, self.rpc_url, self._network_passphrase, self.signer)
-            .cancel_stream(stream_id=stream_id)
+        """Cancel a stream and refund remaining funds."""
+        signer = self._require_signer()
+        builder = StreamBuilder(self.contract_id, self.rpc_url, self._network_passphrase, signer).cancel_stream(
+            stream_id=stream_id
         )
-        tx_builder = builder.build()
-        try:
-            sim = tx_builder.simulate()
-        except Exception as exc:  # noqa: BLE001
-            raise FlowFiSimulationError(f"Simulation failed: {exc}") from exc
-        return {"cancelled": stream_id, "simulation": str(sim)[:100]}
+        tx_hash, _ = self._submit_and_poll(builder)
+        return {"cancelled": str(stream_id), "transaction_hash": tx_hash}
 
     def close_stream(self, stream_id: str) -> dict[str, Any]:
-        """Close a stream and return residual funds.
-
-        :param stream_id: The stream identifier.
-        :return: A dict with confirmation.
-        """
-        builder = (
-            StreamBuilder(self.contract_id, self.rpc_url, self._network_passphrase, self.signer)
-            .close_stream(stream_id=stream_id)
+        """Close a stream and return residual funds."""
+        signer = self._require_signer()
+        builder = StreamBuilder(self.contract_id, self.rpc_url, self._network_passphrase, signer).close_stream(
+            stream_id=stream_id
         )
-        tx_builder = builder.build()
-        try:
-            sim = tx_builder.simulate()
-        except Exception as exc:  # noqa: BLE001
-            raise FlowFiSimulationError(f"Simulation failed: {exc}") from exc
-        return {"closed": stream_id, "simulation": str(sim)[:100]}
+        tx_hash, _ = self._submit_and_poll(builder)
+        return {"closed": str(stream_id), "transaction_hash": tx_hash}
 
 
 class AsyncFlowFiClient:
-    """Asynchronous FlowFi client.
-
-    Wraps the synchronous client in a thread-pool executor so that ``await``‑based
-    calls are non‑blocking.  The public API mirrors :class:`FlowFiClient`.
-    """
+    """Asynchronous FlowFi client wrapping :class:`FlowFiClient` in an executor."""
 
     def __init__(
         self,
@@ -184,9 +186,6 @@ class AsyncFlowFiClient:
     ) -> None:
         self._client = FlowFiClient(rpc_url, contract_id, network, signer)
 
-    # Delegate every method to the sync client running in an executor.
-    # For brevity only the most common methods are shown; the full suite can be
-    # generated with ``copy``/``wraps`` if needed.
     async def create_stream(
         self,
         recipient: str,
@@ -195,48 +194,10 @@ class AsyncFlowFiClient:
         duration: int,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        import asyncio, concurrent.futures
+        import asyncio
 
         loop = asyncio.get_running_loop()
-        with concurrent.futures.ThreadPoolExecutor() as pool:
-            return await loop.run_in_executor(
-                pool,
-                self._client.create_stream,
-                recipient,
-                token,
-                amount,
-                duration,
-                **kwargs,
-            )
-
-    async def get_claimable_amount(self, stream_id: str) -> dict[str, Any]:
-        import asyncio, concurrent.futures
-        loop = asyncio.get_running_loop()
-        with concurrent.futures.ThreadPoolExecutor() as pool:
-            return await loop.run_in_executor(
-                pool, self._client.get_claimable_amount, stream_id
-            )
-
-    async def withdraw(self, stream_id: str) -> dict[str, Any]:
-        import asyncio, concurrent.futures
-        loop = asyncio.get_running_loop()
-        with concurrent.futures.ThreadPoolExecutor() as pool:
-            return await loop.run_in_executor(pool, self._client.withdraw, stream_id)
-
-    async def top_up_stream(self, stream_id: str, amount: int) -> dict[str, Any]:
-        import asyncio, concurrent.futures
-        loop = asyncio.get_running_loop()
-        with concurrent.futures.ThreadPoolExecutor() as pool:
-            return await loop.run_in_executor(pool, self._client.top_up_stream, stream_id, amount)
-
-    async def cancel_stream(self, stream_id: str) -> dict[str, Any]:
-        import asyncio, concurrent.futures
-        loop = asyncio.get_running_loop()
-        with concurrent.futures.ThreadPoolExecutor() as pool:
-            return await loop.run_in_executor(pool, self._client.cancel_stream, stream_id)
-
-    async def close_stream(self, stream_id: str) -> dict[str, Any]:
-        import asyncio, concurrent.futures
-        loop = asyncio.get_running_loop()
-        with concurrent.futures.ThreadPoolExecutor() as pool:
-            return await loop.run_in_executor(pool, self._client.close_stream, stream_id)
+        return await loop.run_in_executor(
+            None,
+            lambda: self._client.create_stream(recipient, token, amount, duration, **kwargs),
+        )
