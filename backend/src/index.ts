@@ -12,16 +12,18 @@ import logger from "./logger.js";
 import {
   startWorkers,
   stopWorkers,
-  waitForWorkersDrain,
 } from "./workers/index.js";
 import { sseService } from "./services/sse.service.js";
 import {
   connectRedis,
   disconnectRedis,
-  stopMemoryCacheSweep,
 } from "./lib/redis.js";
 import { rpcPool } from "./lib/rpc-pool.js";
-import { gracefulShutdown } from "./lib/shutdown.js";
+import {
+  createShutdown,
+  startServer,
+  type MigrationRecord,
+} from "./server-lifecycle.js";
 
 // Fail fast on missing/invalid DATABASE_URL, PORT, NODE_ENV, SOROBAN_RPC_URL
 // before any connection is attempted (issue #1646).
@@ -29,70 +31,80 @@ const env = loadEnv();
 
 const SHUTDOWN_TIMEOUT_MS = 30_000;
 
-const startServer = async () => {
-  try {
+// Startup and shutdown live in ./server-lifecycle.ts so each failure path is
+// unit-tested (#1722, #1723); this file only wires the real dependencies.
+void startServer({
+  logger,
+  exit: (code) => process.exit(code),
+  port: env.port,
+  connectDatabase: async () => {
     const { prisma } = await import("./lib/prisma.js");
     await prisma.$connect();
     await prisma.$queryRaw`SELECT 1`;
-    logger.info("Database connection established successfully");
+  },
+  readMigrations: async () => {
+    const { prisma } = await import("./lib/prisma.js");
+    return prisma.$queryRaw<MigrationRecord[]>`
+      SELECT migration_name, finished_at, rolled_back_at
+      FROM "_prisma_migrations"
+      ORDER BY started_at`;
+  },
+  // Graceful fallback to single-instance mode when Redis is absent.
+  connectRedis,
+  initRealtime: () => sseService.initRedisSubscription(),
+  listen: (port) =>
+    new Promise((resolve, reject) => {
+      const server = app.listen(port);
+      server.once("error", reject);
+      server.once("listening", () => {
+        server.off("error", reject);
+        logger.info(
+          `API Documentation available at http://localhost:${port}/api-docs`,
+        );
+        logger.info(
+          `Prometheus metrics available at http://localhost:${port}/metrics`,
+        );
+        resolve(server);
+      });
+    }),
+  startWorkers,
+  cleanupAfterFailedStartup: async () => {
+    stopWorkers();
+    await disconnectRedis();
+    const { prisma } = await import("./lib/prisma.js");
+    await prisma.$disconnect();
+  },
+}).then((server) => {
+  if (!server) return;
 
-    // Connect Redis (graceful fallback to single-instance mode when absent)
-    await connectRedis();
-    await sseService.initRedisSubscription();
-
-    const port = env.port;
-    const server = app.listen(port, () => {
-      logger.info(`Server started on port ${port}`);
-      logger.info(
-        `API Documentation available at http://localhost:${port}/api-docs`,
+  const shutdown = createShutdown({
+    logger,
+    exit: (code) => process.exit(code),
+    server,
+    timeoutMs: SHUTDOWN_TIMEOUT_MS,
+    notifyClients: () => sseService.sendReconnectToAll(),
+    stopWorkers,
+    stopHealthProbes: () => rpcPool.stopHealthProbes(),
+    waitForIndexerDrain: async () => {
+      const { sorobanEventWorker } = await import(
+        "./workers/soroban-event-worker.js"
       );
-      logger.info(
-        `Prometheus metrics available at http://localhost:${port}/metrics`,
-      );
-    });
+      await sorobanEventWorker.waitForDrain();
+    },
+    disconnectRedis,
+    disconnectDatabase: async () => {
+      const { prisma } = await import("./lib/prisma.js");
+      await prisma.$disconnect();
+    },
+    // Drain the pg pool so idle clients are closed cleanly and no dangling
+    // connections are left for Postgres to reap via server-side keepalives.
+    drainPgPool: async (timeoutMs) => {
+      const { pool } = await import("./lib/prisma.js");
+      const { drainPgPool } = await import("./lib/pg-pool.js");
+      await drainPgPool(pool, { timeoutMs });
+    },
+  });
 
-    await startWorkers();
-
-    const shutdown = (signal: string) => {
-      void gracefulShutdown(signal, {
-        server,
-        notifyReconnect: () => sseService.sendReconnectToAll(),
-        closeSseClients: () => sseService.closeAllClients(),
-        stopWorkers,
-        drainWorkers: waitForWorkersDrain,
-        stopCacheSweep: stopMemoryCacheSweep,
-        stopHealthProbes: () => rpcPool.stopHealthProbes(),
-        disconnectRedis,
-        disconnectDatabase: async () => {
-          const { prisma: db } = await import("./lib/prisma.js");
-          await db.$disconnect();
-          logger.info("Database connection closed.");
-        },
-        // Bound the wait so a wedged query cannot hang teardown.
-        drainPgPool: async () => {
-          const { pool } = await import("./lib/prisma.js");
-          const { drainPgPool } = await import("./lib/pg-pool.js");
-          await drainPgPool(pool, { timeoutMs: SHUTDOWN_TIMEOUT_MS });
-        },
-        timeoutMs: SHUTDOWN_TIMEOUT_MS,
-      }).then(
-        (exitCode) => process.exit(exitCode),
-        (err) => {
-          logger.error("Unhandled error during shutdown:", err);
-          process.exit(1);
-        },
-      );
-    };
-
-    process.once("SIGTERM", () => shutdown("SIGTERM"));
-    process.once("SIGINT", () => shutdown("SIGINT"));
-  } catch (error) {
-    logger.error(
-      "Failed to start server due to database connection error:",
-      error,
-    );
-    process.exit(1);
-  }
-};
-
-startServer();
+  process.on("SIGTERM", () => void shutdown("SIGTERM"));
+  process.on("SIGINT", () => void shutdown("SIGINT"));
+});

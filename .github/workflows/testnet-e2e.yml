@@ -51,7 +51,8 @@ jobs:
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
-          targets: wasm32-unknown-unknown
+          # Stellar CLI 23+ builds contracts for wasm32v1-none.
+          targets: wasm32v1-none
 
       - name: Rust Cache
         if: inputs.contract_id == ''
@@ -63,8 +64,11 @@ jobs:
         if: inputs.contract_id == ''
         run: |
           set -euo pipefail
-          STELLAR_VERSION=22.0.0
-          STELLAR_SHA256=8df55a1aeff5ad2e7a036480f42956ab91d03c05f32a9025b46b86dc9b2c66bc
+          # Pinned with a checksum. 22.0.0 had no `contract build --optimize`,
+          # which failed every scheduled run at the build step (#1631); the
+          # CI contract job builds the same way with a current CLI.
+          STELLAR_VERSION=30.1.0
+          STELLAR_SHA256=3b63e324c205273d06bced9a629b8b797b39bd160c75badfc261cebf0fcba67b
           curl -fsSL -o /tmp/stellar-cli.tar.gz "https://github.com/stellar/stellar-cli/releases/download/v${STELLAR_VERSION}/stellar-cli-${STELLAR_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
           echo "${STELLAR_SHA256}  /tmp/stellar-cli.tar.gz" | sha256sum -c -
           mkdir -p "$HOME/.stellar-cli/bin"
@@ -76,11 +80,25 @@ jobs:
         working-directory: contracts
         run: |
           set -euo pipefail
-          stellar contract build --optimize
-          # The deploy step below reads `.optimized.wasm`; the new build
-          # command optimizes in place, so preserve the legacy filename.
-          cp target/wasm32-unknown-unknown/release/stream_contract.wasm \
-             target/wasm32-unknown-unknown/release/stream_contract.optimized.wasm
+          stellar contract build --package stream_contract --optimize
+          # The deploy step below reads the legacy `.optimized.wasm` path. The
+          # build optimizes in place, into target/wasm32v1-none on current CLI
+          # releases, so locate the output rather than assume a directory.
+          RELEASE_DIR="target/wasm32-unknown-unknown/release"
+          mkdir -p "$RELEASE_DIR"
+          src=""
+          for dir in target/wasm32v1-none/release target/wasm32-unknown-unknown/release; do
+            if [ -f "$dir/stream_contract.wasm" ]; then
+              src="$dir/stream_contract.wasm"
+              break
+            fi
+          done
+          if [ -z "$src" ]; then
+            echo "::error::stream_contract.wasm not found after stellar contract build"
+            exit 1
+          fi
+          cp "$src" "$RELEASE_DIR/stream_contract.optimized.wasm"
+          ls -la "$RELEASE_DIR/stream_contract.optimized.wasm"
       - name: Fund ephemeral deployer & deploy
         id: deploy
         if: inputs.contract_id == ''
