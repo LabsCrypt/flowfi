@@ -60,6 +60,13 @@ const mocks = vi.hoisted(() => {
   };
 });
 
+// The admin limiter allows 30 requests a minute per IP, and this file sends
+// more than that from one IP, so later tests would get 429s instead of the
+// behaviour they assert. Its limits are covered in admin-rate-limiter.test.ts.
+vi.mock('../../src/middleware/admin-rate-limiter.middleware.js', () => ({
+  adminRateLimiter: (_req: unknown, _res: unknown, next: () => void) => next(),
+}));
+
 vi.mock('../../src/services/sse.service.js', () => ({
   sseService: mocks.sseService,
   SSEService: vi.fn(() => mocks.sseService),
@@ -502,6 +509,8 @@ describe('GET /v1/admin/indexer/status', () => {
   });
 });
 
+const RESET_LEDGER_ERROR = 'ledger must be a non-negative integer no greater than 4294967295';
+
 describe('POST /v1/admin/indexer/reset', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -538,9 +547,74 @@ describe('POST /v1/admin/indexer/reset', () => {
         .send(body);
 
       expect(res.status).toBe(400);
-      expect(res.body).toEqual({ error: { code: 'BAD_REQUEST', message: 'ledger must be a non-negative integer', requestId: expect.any(String) } });
+      expect(res.body).toEqual({ error: { code: 'BAD_REQUEST', message: RESET_LEDGER_ERROR, requestId: expect.any(String) } });
     }
 
+    expect(resetIndexer).not.toHaveBeenCalled();
+  });
+
+  // #1726: values that Number() would coerce into some other ledger.
+  it.each([
+    ['null', { ledger: null }],
+    ['an empty string', { ledger: '' }],
+    ['a boolean', { ledger: true }],
+    ['an array', { ledger: [5] }],
+    ['an object', { ledger: { value: 5 } }],
+    ['a hex string', { ledger: '0x10' }],
+    ['an exponent string', { ledger: '1e3' }],
+    ['a padded string', { ledger: ' 12 ' }],
+    ['a signed string', { ledger: '+5' }],
+    ['a fractional string', { ledger: '12.0' }],
+    ['an unsafe integer', { ledger: 2 ** 53 + 2 }],
+    ['a value above uint32', { ledger: 4_294_967_296 }],
+    ['a digit string above uint32', { ledger: '4294967296' }],
+    ['a very long digit string', { ledger: '9'.repeat(40) }],
+    ['Infinity sent as a string', { ledger: 'Infinity' }],
+  ])('rejects %s with 400 and never resets or previews', async (_label, body) => {
+    const res = await request(app)
+      .post('/v1/admin/indexer/reset')
+      .set('Authorization', `Bearer ${createToken()}`)
+      .send(body);
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatchObject({ code: 'BAD_REQUEST', message: RESET_LEDGER_ERROR });
+    expect(resetIndexer).not.toHaveBeenCalled();
+    expect(previewReset).not.toHaveBeenCalled();
+  });
+
+  it('rejects an invalid ledger on a dry run too', async () => {
+    const res = await request(app)
+      .post('/v1/admin/indexer/reset?dryRun=true')
+      .set('Authorization', `Bearer ${createToken()}`)
+      .send({ ledger: -1 });
+
+    expect(res.status).toBe(400);
+    expect(previewReset).not.toHaveBeenCalled();
+  });
+
+  it('accepts the uint32 boundaries', async () => {
+    for (const ledger of [0, 4_294_967_295, '4294967295']) {
+      const res = await request(app)
+        .post('/v1/admin/indexer/reset')
+        .set('Authorization', `Bearer ${createToken()}`)
+        .send({ ledger });
+
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual({ ok: true, lastLedger: Number(ledger) });
+    }
+    expect(resetIndexer).toHaveBeenLastCalledWith(4_294_967_295);
+  });
+
+  it('returns 500 with the error envelope when the dry-run preview fails', async () => {
+    vi.mocked(previewReset).mockRejectedValueOnce(new Error('database unavailable'));
+
+    const res = await request(app)
+      .post('/v1/admin/indexer/reset?dryRun=true')
+      .set('Authorization', `Bearer ${createToken()}`)
+      .send({ ledger: 10 });
+
+    expect(res.status).toBe(500);
+    expect(res.body.error).toMatchObject({ code: 'INTERNAL_SERVER_ERROR', message: 'Reset failed' });
     expect(resetIndexer).not.toHaveBeenCalled();
   });
 
