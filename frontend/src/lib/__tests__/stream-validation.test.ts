@@ -21,6 +21,8 @@ import {
   validateAmount,
   validateDuration,
   getSpendableBalance,
+  isSelfRecipient,
+  SELF_RECIPIENT_ERROR,
   XLM_BASE_RESERVE,
   type StreamFormData,
 } from "@/lib/stream-validation";
@@ -410,5 +412,56 @@ describe("validateStreamForm", () => {
         "Amount exceeds maximum precision (7 decimal places)",
       );
     });
+  });
+});
+
+// ─── Self-recipient (#1632) ───────────────────────────────────────────────────
+
+describe("recipient equal to the connected sender (#1632)", () => {
+  const SENDER = "GDVEU3DD4KOFECV66VIHWEZOYX4ZKR3WV27L464SIIPOU2IUI3JCZA57";
+
+  it("has the documented message", () => {
+    expect(SELF_RECIPIENT_ERROR).toBe(
+      "Recipient address cannot be the same as your connected sender wallet",
+    );
+  });
+
+  it.each([
+    ["exact", SENDER],
+    ["padded with whitespace", `  ${SENDER}\t`],
+    ["lower case", SENDER.toLowerCase()],
+    ["mixed case with whitespace", ` ${SENDER.slice(0, 20).toLowerCase()}${SENDER.slice(20)} `],
+  ])("rejects the sender's own key (%s)", (_label, recipient) => {
+    expect(isSelfRecipient(recipient, SENDER)).toBe(true);
+    expect(validateRecipient(recipient, SENDER)).toBe(SELF_RECIPIENT_ERROR);
+  });
+
+  it("matches a sender address that itself has stray whitespace", () => {
+    expect(validateRecipient(SENDER, `  ${SENDER} `)).toBe(SELF_RECIPIENT_ERROR);
+  });
+
+  it("accepts a different valid key", () => {
+    expect(isSelfRecipient(VALID_KEY, SENDER)).toBe(false);
+    expect(validateRecipient(VALID_KEY, SENDER)).toBeNull();
+  });
+
+  it.each([[undefined], [null], [""], ["   "]])("skips the check when no wallet is connected (%j)", (sender) => {
+    expect(isSelfRecipient(SENDER, sender)).toBe(false);
+    expect(validateRecipient(SENDER, sender)).toBeNull();
+  });
+
+  it("still reports an empty recipient as required", () => {
+    expect(validateRecipient("  ", SENDER)).toBe("Recipient address is required");
+  });
+
+  it("applies in validateStreamForm for step 2 and in flat mode, not for other steps", () => {
+    const form = { ...VALID_FORM, recipient: SENDER };
+
+    expect(validateStreamForm(form, { step: 2, senderAddress: SENDER })).toEqual({
+      recipient: SELF_RECIPIENT_ERROR,
+    });
+    expect(validateStreamForm(form, { senderAddress: SENDER }).recipient).toBe(SELF_RECIPIENT_ERROR);
+    expect(validateStreamForm(form, { step: 3, senderAddress: SENDER })).toEqual({});
+    expect(validateStreamForm(form, { step: 2 })).toEqual({});
   });
 });

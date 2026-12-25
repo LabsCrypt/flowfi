@@ -1,11 +1,13 @@
 "use client";
 import React, { useRef, useEffect, useState } from "react";
-import { validateRecipient } from "@/lib/stream-validation";
+import { isSelfRecipient, validateRecipient } from "@/lib/stream-validation";
 
 interface RecipientStepProps {
   value: string;
   onChange: (value: string) => void;
   error?: string;
+  /** The connected wallet, which may not also be the recipient (#1632). */
+  senderAddress?: string;
 }
 
 const STELLAR_PUBLIC_KEY_LENGTH = 56;
@@ -14,6 +16,7 @@ export const RecipientStep: React.FC<RecipientStepProps> = ({
   value,
   onChange,
   error,
+  senderAddress,
 }) => {
   const inputRef = useRef<HTMLInputElement>(null);
   const [touched, setTouched] = useState(false);
@@ -30,11 +33,14 @@ export const RecipientStep: React.FC<RecipientStepProps> = ({
   // flash errors while still catching bad checksums immediately.
   const liveError =
     touched || trimmed.length >= STELLAR_PUBLIC_KEY_LENGTH
-      ? validateRecipient(value)
+      ? validateRecipient(value, senderAddress)
       : null;
 
-  // The wizard-provided error (set on step validation) takes precedence.
-  const displayError = error ?? liveError;
+  // The wizard-provided error (set on step validation) takes precedence,
+  // except that the sender's own address is always reported as soon as it is
+  // entered, even over an error from an earlier "Next".
+  const selfError = isSelfRecipient(value, senderAddress) ? liveError : null;
+  const displayError = selfError ?? error ?? liveError;
 
   const handleChange = (next: string) => {
     setTouched(true);

@@ -25,6 +25,8 @@ export interface Stream {
   ratePerSecond: number;
   lastUpdateTime: number;
   isActive: boolean;
+  /** Unix seconds the stream was paused at; null or absent when running. */
+  pausedAt?: number | null;
 }
 
 export interface DashboardSnapshot {
@@ -133,6 +135,7 @@ export function mapBackendStreamToFrontend(s: BackendStream, counterparty: strin
     ratePerSecond,
     lastUpdateTime: s.lastUpdateTime,
     isActive: s.isActive,
+    pausedAt: s.pausedAt ?? null,
   };
 }
 

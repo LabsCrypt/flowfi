@@ -142,3 +142,83 @@ describe("CancelConfirmModal submission and validation", () => {
     expect(screen.getAllByText(/0 USDC/).length).toBeGreaterThan(0);
   });
 });
+
+describe("CancelConfirmModal streamed vs refunded bar (#1639)", () => {
+  const props = {
+    streamId: "stream-42",
+    recipient: "GDEF456ABC789GHI012JKL345MNO678PQR901STU234VWX567YZA123BCD",
+    token: "USDC",
+    deposited: 1000,
+    withdrawn: 200,
+    onConfirm: vi.fn().mockResolvedValue(undefined),
+    onClose: vi.fn(),
+  };
+  const NOW = Date.UTC(2027, 0, 1) / 1000;
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(NOW * 1000);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const bar = () => screen.getByRole("img", { name: /streamed to the recipient/i });
+  const width = (testId: string) => (screen.getByTestId(testId) as HTMLElement).style.width;
+
+  it("shows the vested and refunded shares to one decimal place", () => {
+    // 200 withdrawn + 1/s for 445s since the last withdrawal = 645 of 1000.
+    render(<CancelConfirmModal {...props} ratePerSecond={1} lastUpdateTime={NOW - 445} />);
+
+    expect(screen.getByText("64.5% Streamed")).toBeInTheDocument();
+    expect(screen.getByText("35.5% Refunded")).toBeInTheDocument();
+    expect(bar()).toHaveAccessibleName("64.5% streamed to the recipient, 35.5% refunded to you");
+    expect(width("cancel-split-streamed")).toBe("64.5%");
+    expect(width("cancel-split-refunded")).toBe("35.5%");
+    expect(screen.getByText("Recipient keeps 645 USDC")).toBeInTheDocument();
+    expect(screen.getByText("Returned to you 355 USDC")).toBeInTheDocument();
+  });
+
+  it("handles 0% streamed", () => {
+    render(<CancelConfirmModal {...props} withdrawn={0} ratePerSecond={1} lastUpdateTime={NOW} />);
+
+    expect(screen.getByText("0.0% Streamed")).toBeInTheDocument();
+    expect(screen.getByText("100.0% Refunded")).toBeInTheDocument();
+    expect(width("cancel-split-streamed")).toBe("0%");
+    expect(width("cancel-split-refunded")).toBe("100%");
+  });
+
+  it("handles 100% streamed without overflowing the bar", () => {
+    render(<CancelConfirmModal {...props} ratePerSecond={10} lastUpdateTime={NOW - 10_000} />);
+
+    expect(screen.getByText("100.0% Streamed")).toBeInTheDocument();
+    expect(screen.getByText("0.0% Refunded")).toBeInTheDocument();
+    expect(width("cancel-split-streamed")).toBe("100%");
+    expect(width("cancel-split-refunded")).toBe("0%");
+    expect(screen.queryByText(/NaN/)).not.toBeInTheDocument();
+  });
+
+  it("freezes the vested share at the pause time", () => {
+    render(
+      <CancelConfirmModal {...props} ratePerSecond={1} lastUpdateTime={NOW - 1_000} pausedAt={NOW - 900} />,
+    );
+
+    // 200 + 100 vested before the pause.
+    expect(screen.getByText("30.0% Streamed")).toBeInTheDocument();
+  });
+
+  it("falls back to the withdrawn share when no rate is known", () => {
+    render(<CancelConfirmModal {...props} />);
+
+    expect(screen.getByText("20.0% Streamed")).toBeInTheDocument();
+    expect(screen.getByText("80.0% Refunded")).toBeInTheDocument();
+  });
+
+  it("omits the bar when nothing was deposited", () => {
+    render(<CancelConfirmModal {...props} deposited={0} withdrawn={0} />);
+
+    expect(screen.queryByTestId("cancel-split")).not.toBeInTheDocument();
+    expect(screen.queryByText(/NaN/)).not.toBeInTheDocument();
+  });
+});
