@@ -7,8 +7,8 @@ const sampleStream: Stream = {
   id: "42",
   date: "2026-12-01",
   recipient: "GABCD1234",
-  deposited: "100",
-  withdrawn: "25",
+  deposited: 100,
+  withdrawn: 25,
   token: "USDC",
   status: "Active",
 };
