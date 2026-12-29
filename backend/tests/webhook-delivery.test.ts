@@ -21,6 +21,7 @@ vi.mock("node:dns/promises", () => ({
 
 import {
   deliverWebhook,
+  generateWebhookSignature,
   verifyWebhookSignature,
 } from "../src/services/webhook.service.js";
 
@@ -107,6 +108,17 @@ describe("webhook delivery", () => {
     await vi.runAllTimersAsync();
     return result;
   }
+
+  it("rejects a signature of a different byte length without throwing (#2170)", () => {
+    const timestamp = Math.floor(NOW / 1000);
+    const body = JSON.stringify(PAYLOAD);
+    const valid = generateWebhookSignature(body, SUBSCRIPTION.secretKey, timestamp);
+
+    expect(verifyWebhookSignature(body, valid, SUBSCRIPTION.secretKey, timestamp)).toBe(true);
+    expect(() => verifyWebhookSignature(body, "abc", SUBSCRIPTION.secretKey, timestamp)).not.toThrow();
+    expect(verifyWebhookSignature(body, "abc", SUBSCRIPTION.secretKey, timestamp)).toBe(false);
+    expect(verifyWebhookSignature(body, `${valid}00`, SUBSCRIPTION.secretKey, timestamp)).toBe(false);
+  });
 
   it("signs every attempt within the default replay window and keeps one delivery ID (#1694)", async () => {
     const attempts: Array<{ timestamp: number; signature: string; id: string; body: string; valid: boolean }> = [];
