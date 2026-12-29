@@ -1,4 +1,4 @@
-﻿import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
   pollTransactionWithRetry,
   pollUntil,
@@ -290,6 +290,17 @@ describe('pollUntil — retries on "not done yet" as well as errors', () => {
       PollRetryExhaustedError,
     );
     expect(poll).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects invalid pollUntil options (negative maxRetries / non-positive initialDelayMs)', async () => {
+    const { sleep } = fakeSleep();
+    const poll = vi.fn().mockResolvedValue({ ok: true });
+    await expect(
+      pollUntil(poll, () => true, opts({ sleep, maxRetries: -1 })),
+    ).rejects.toThrow();
+    await expect(
+      pollUntil(poll, () => true, opts({ sleep, initialDelayMs: 0 })),
+    ).rejects.toThrow();
   });
 });
 
